@@ -1,7 +1,10 @@
-"""Plot the normalized stationary NMDA voltage density.
+"""Compute and plot the normalized stationary NMDA voltage density.
 
-The manual unittest runnable at the bottom is intended to be launched from
-PyCharm.  All voltage calculations use mV and all time calculations use ms.
+The reusable analytical and plotting functions and their manual PyCharm
+runnable live together in this module.  Run
+``PlotStationaryVoltageDensityRunnables.test_compute_and_show_stationary_voltage_density``
+to evaluate and display ``r_0(V)``.  All voltage calculations use mV and all
+time calculations use ms.
 """
 
 import unittest
@@ -89,12 +92,11 @@ def compute_stationary_voltage_density(
 ):
     r"""Compute the normalized density ``r_0(V)`` on a voltage grid.
 
-    The exponent is evaluated relative to finite ``E_L``:
+    The exponent is evaluated with the corrected lower limit ``E_L``:
 
         2/sigma^2 * integral(E_L, V) f(u)/g(u)^2 du.
 
-    Replacing the formally written lower limit ``-infinity`` by ``E_L`` only
-    adds a V-independent constant, which cancels during normalization.
+    Therefore the integral contribution is exactly zero at ``V = E_L``.
     """
     e_l_mV = float(experiment.E_L / mV)
     e_e_mV = float(experiment.E_E / mV)
@@ -177,9 +179,10 @@ def compute_and_plot_default_density(*, show_plot=True):
 
 
 class PlotStationaryVoltageDensityRunnables(unittest.TestCase):
-    """Manual PyCharm runnable which computes and shows the density plot."""
+    """PyCharm runnables for inspecting the stationary-density calculation."""
 
     def test_compute_and_show_stationary_voltage_density(self):
+        """Compute, normalize, and display the stationary NMDA voltage density."""
         result, _, _ = compute_and_plot_default_density(show_plot=True)
         normalization = np.trapezoid(
             result["density_per_mV"], result["voltage_mV"]
@@ -187,7 +190,3 @@ class PlotStationaryVoltageDensityRunnables(unittest.TestCase):
         self.assertAlmostEqual(1.0, float(normalization), places=10)
         self.assertTrue(np.all(np.isfinite(result["density_per_mV"])))
         self.assertTrue(np.all(result["density_per_mV"] >= 0.0))
-
-
-if __name__ == "__main__":
-    unittest.main()

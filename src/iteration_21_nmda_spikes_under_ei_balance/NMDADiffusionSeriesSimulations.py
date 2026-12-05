@@ -1122,7 +1122,7 @@ def plot_M_series_toward_diffusion_approximation(
     ``time_ms`` followed by one ``voltage_mV`` column per model.  When it is
     supplied, no diffusion-limit simulation is run.
     """
-    from iteration_24_compartment_by_noise_process.NoiseProcessNMDASpikesScripts import (
+    from iteration_24_compartment_by_noise_process.HorsthemkeApproximations_NoiseProcessNMDASpikesScripts import (
         NoiseLimitMethod,
         simulate_ito_corrected_euler_maruyama,
         simulate_stratonovich_as_ito_euler_maruyama,

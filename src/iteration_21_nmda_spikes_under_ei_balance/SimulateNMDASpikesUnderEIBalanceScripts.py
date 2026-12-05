@@ -114,6 +114,22 @@ TRACE_DYNAMIC_MAGNESIUM_MODEL_EQUATIONS = (
     TRACE_MODEL_EQUATIONS[4],
 )
 
+TRACE_ZERO_RISE_MODEL_EQUATIONS = (
+    TRACE_MODEL_EQUATIONS[0],
+    TRACE_MODEL_EQUATIONS[1],
+    TRACE_MODEL_EQUATIONS[2],
+    r"$\frac{ds_{NMDA}}{dt}=-\frac{s_{NMDA}}{\tau_{decay}}+w_{NMDA}\sum_k\delta(t-t_k)$",
+    r"$\tau_{rise}=0$: instantaneous rise; $x_{NMDA}$ is not used",
+)
+
+TRACE_ZERO_RISE_DYNAMIC_MAGNESIUM_MODEL_EQUATIONS = (
+    TRACE_DYNAMIC_MAGNESIUM_MODEL_EQUATIONS[0],
+    TRACE_DYNAMIC_MAGNESIUM_MODEL_EQUATIONS[1],
+    TRACE_DYNAMIC_MAGNESIUM_MODEL_EQUATIONS[2],
+    TRACE_ZERO_RISE_MODEL_EQUATIONS[3],
+    TRACE_ZERO_RISE_MODEL_EQUATIONS[4],
+)
+
 
 @dataclass(frozen=True)
 class DebugHistogramSaveConfiguration:
@@ -364,6 +380,26 @@ I_NMDA = g_NMDA * (V - E_E) : amp
 """
 
 
+# Instantaneous-rise limit: events jump s_NMDA directly and x_NMDA remains
+# available as a zero-valued diagnostic so result/plot interfaces stay stable.
+AMPA_NMDA_ZERO_RISE_MODEL = AMPA_NMDA_SINGLE_COMPARTMENT_MODEL.replace(
+    "dx_NMDA/dt = -x_NMDA / tau_NMDA_rise : 1\n"
+    "ds_NMDA/dt = -s_NMDA / tau_NMDA_decay\n"
+    "             + alpha_NMDA * x_NMDA : 1",
+    "x_NMDA : 1\n"
+    "ds_NMDA/dt = -s_NMDA / tau_NMDA_decay : 1",
+)
+AMPA_NMDA_ZERO_RISE_DYNAMIC_MAGNESIUM_MODEL = (
+    AMPA_NMDA_DYNAMIC_MAGNESIUM_MODEL.replace(
+        "dx_NMDA/dt = -x_NMDA / tau_NMDA_rise : 1\n"
+        "ds_NMDA/dt = -s_NMDA / tau_NMDA_decay\n"
+        "             + alpha_NMDA * x_NMDA : 1",
+        "x_NMDA : 1\n"
+        "ds_NMDA/dt = -s_NMDA / tau_NMDA_decay : 1",
+    )
+)
+
+
 def simulate_ampa_nmda_single_compartment_ensemble(experiment):
     """Simulate independent copies and return voltage samples and statistics.
 
@@ -372,7 +408,7 @@ def simulate_ampa_nmda_single_compartment_ensemble(experiment):
     conductance and NMDA ``x``. Compartments have independent realizations.
     """
     n_models, n_e, n_NMDA = experiment.n_models, experiment.n_e, experiment.n_nmda
-    if not 0 < n_NMDA < n_e:
+    if not 0 < n_NMDA <= n_e:
         raise ValueError("n_nmda must satisfy 0 < n_nmda < n_e")
     simulation_time, burn_in, dt = experiment.simulation_time, experiment.burn_in, experiment.dt
     random_seed, r_e = experiment.random_seed, experiment.r_e
@@ -391,11 +427,21 @@ def simulate_ampa_nmda_single_compartment_ensemble(experiment):
     clock = Clock(dt=dt)
     g_NMDA = g_NMDA_max / n_NMDA
     dynamic_magnesium_block = magnesium_block_tau is not None
-    model_equations = (
-        AMPA_NMDA_DYNAMIC_MAGNESIUM_MODEL
-        if dynamic_magnesium_block
-        else AMPA_NMDA_SINGLE_COMPARTMENT_MODEL
-    )
+    if tau_NMDA_rise < 0 * ms:
+        raise ValueError("tau_nmda_rise must be nonnegative")
+    instantaneous_nmda_rise = tau_NMDA_rise == 0 * ms
+    if instantaneous_nmda_rise:
+        model_equations = (
+            AMPA_NMDA_ZERO_RISE_DYNAMIC_MAGNESIUM_MODEL
+            if dynamic_magnesium_block
+            else AMPA_NMDA_ZERO_RISE_MODEL
+        )
+    else:
+        model_equations = (
+            AMPA_NMDA_DYNAMIC_MAGNESIUM_MODEL
+            if dynamic_magnesium_block
+            else AMPA_NMDA_SINGLE_COMPARTMENT_MODEL
+        )
     namespace = {
         "C_m": C_m,
         "g_L": g_L,
@@ -447,12 +493,17 @@ def simulate_ampa_nmda_single_compartment_ensemble(experiment):
         clock=clock,
         name="shared_ampa_nmda_sources",
     )
+    nmda_event = (
+        "s_NMDA_post += w_NMDA"
+        if instantaneous_nmda_rise
+        else "x_NMDA_post += w_NMDA"
+    )
     shared_synapses = Synapses(
         shared_sources,
         compartments,
-        on_pre="""
+        on_pre=f"""
         g_e_shared_post += w_AMPA
-        x_NMDA_post += w_NMDA
+        {nmda_event}
         """,
         namespace={"w_AMPA": w_AMPA, "w_NMDA": w_NMDA},
         clock=clock,
@@ -491,9 +542,17 @@ def simulate_ampa_nmda_single_compartment_ensemble(experiment):
     return {
         "model_equations": model_equations,
         "trace_model_equations": (
-            TRACE_DYNAMIC_MAGNESIUM_MODEL_EQUATIONS
-            if dynamic_magnesium_block
-            else TRACE_MODEL_EQUATIONS
+            (
+                TRACE_ZERO_RISE_DYNAMIC_MAGNESIUM_MODEL_EQUATIONS
+                if dynamic_magnesium_block
+                else TRACE_ZERO_RISE_MODEL_EQUATIONS
+            )
+            if instantaneous_nmda_rise
+            else (
+                TRACE_DYNAMIC_MAGNESIUM_MODEL_EQUATIONS
+                if dynamic_magnesium_block
+                else TRACE_MODEL_EQUATIONS
+            )
         ),
         "magnesium_block_tau_ms": (
             float(magnesium_block_tau / ms) if dynamic_magnesium_block else None
@@ -1065,6 +1124,17 @@ def fit_single_exponential(values, random_seed=21, max_samples=20_000):
     }
 
 
+def sample_distribution_values(values, max_samples=20_000):
+    """Return a deterministic, bounded sample for diagnostic fits and histograms."""
+    flat_values = np.asarray(values, dtype=float).ravel()
+    if flat_values.size > max_samples:
+        sample_indices = np.linspace(
+            0, flat_values.size - 1, num=max_samples, dtype=np.int64
+        )
+        flat_values = flat_values[sample_indices]
+    return flat_values[np.isfinite(flat_values)]
+
+
 def plot_chosen_ampa_nmda_traces(
     result,
     chosen_model_indices=(0, 1, 2),
@@ -1106,9 +1176,21 @@ def plot_chosen_ampa_nmda_traces(
         trace_axes[3].plot(time_ms, result["s_nmda"][model_index], label=label)
         trace_axes[4].plot(time_ms, result["x_nmda"][model_index], label=label)
 
-    # Use all recorded samples from all compartments for the distributions.
+    # The simulation arrays can contain tens of millions of values.  A fixed,
+    # evenly spaced sample is ample for these diagnostic plots and EM fits and
+    # avoids repeatedly processing every recorded value after simulation.
+    distribution_values = tuple(
+        sample_distribution_values(values)
+        for values in (
+            result["voltage_mV"],
+            result["g_ampa_nS"],
+            result["effective_g_nmda_nS"],
+            result["s_nmda"],
+            result["x_nmda"],
+        )
+    )
     voltage_histogram_ax.hist(
-        result["voltage_mV"].ravel(),
+        distribution_values[0],
         bins=50,
         density=True,
         orientation="horizontal",
@@ -1116,7 +1198,7 @@ def plot_chosen_ampa_nmda_traces(
         alpha=0.75,
     )
     ampa_histogram_ax.hist(
-        result["g_ampa_nS"].ravel(),
+        distribution_values[1],
         bins=50,
         density=True,
         orientation="horizontal",
@@ -1124,7 +1206,7 @@ def plot_chosen_ampa_nmda_traces(
         alpha=0.75,
     )
     nmda_histogram_ax.hist(
-        result["effective_g_nmda_nS"].ravel(),
+        distribution_values[2],
         bins=50,
         density=True,
         orientation="horizontal",
@@ -1132,7 +1214,7 @@ def plot_chosen_ampa_nmda_traces(
         alpha=0.75,
     )
     s_nmda_histogram_ax.hist(
-        result["s_nmda"].ravel(),
+        distribution_values[3],
         bins=50,
         density=True,
         orientation="horizontal",
@@ -1140,19 +1222,12 @@ def plot_chosen_ampa_nmda_traces(
         alpha=0.75,
     )
     x_nmda_histogram_ax.hist(
-        result["x_nmda"].ravel(),
+        distribution_values[4],
         bins=50,
         density=True,
         orientation="horizontal",
         color="tab:purple",
         alpha=0.75,
-    )
-    distribution_values = (
-        result["voltage_mV"],
-        result["g_ampa_nS"],
-        result["effective_g_nmda_nS"],
-        result["s_nmda"],
-        result["x_nmda"],
     )
     distribution_colors = ("tab:green", "tab:blue", "tab:orange", "tab:red", "tab:purple")
     for fit_axis, values, color, number_of_gaussians in zip(
