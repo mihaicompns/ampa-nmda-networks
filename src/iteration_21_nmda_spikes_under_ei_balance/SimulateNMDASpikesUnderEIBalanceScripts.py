@@ -534,6 +534,11 @@ def simulate_ampa_nmda_single_compartment_ensemble(experiment):
     g_ampa_shared_nS = np.asarray(state.g_e_shared[:, sample_mask] / nS)
     effective_g_nmda_nS = np.asarray(state.g_NMDA[:, sample_mask] / nS)
     s_nmda = np.asarray(state.s_NMDA[:, sample_mask])
+    gamma_nmda = (
+        float(g_NMDA_max / nS)
+        / (n_NMDA * float(g_L / nS))
+        * s_nmda
+    )
     x_nmda = np.asarray(state.x_NMDA[:, sample_mask])
     sigma_mg = np.asarray(state.sigma_Mg[:, sample_mask])
     sigma_mg_inf = np.asarray(state.sigma_Mg_inf[:, sample_mask])
@@ -565,6 +570,7 @@ def simulate_ampa_nmda_single_compartment_ensemble(experiment):
         "g_ampa_shared_nS": g_ampa_shared_nS,
         "effective_g_nmda_nS": effective_g_nmda_nS,
         "s_nmda": s_nmda,
+        "gamma_nmda": gamma_nmda,
         "x_nmda": x_nmda,
         "sigma_mg": sigma_mg,
         "sigma_mg_inf": sigma_mg_inf,
@@ -575,7 +581,6 @@ def simulate_ampa_nmda_single_compartment_ensemble(experiment):
     }
 
 
-def estimate_full_text_json_size(result, sample_size=10_000):
     """Estimate full-precision JSON size without materializing huge lists.
 
     JSON has no native float array representation, so its size depends on the
@@ -1980,6 +1985,7 @@ class SimulateNMDASpikesUnderEIBalanceScriptTestCases(unittest.TestCase):
     def test_simulate_1000_ampa_nmda_with_magnesium_tau(self):
         self.test_simulate_1_000_ampa_nmda_single_compartments(tau_mg = 100 * ms)
 
+    # IMPORTANT METHOD
     def test_simulate_1_000_ampa_nmda_single_compartments(
         self,
         r_e=20 * Hz,

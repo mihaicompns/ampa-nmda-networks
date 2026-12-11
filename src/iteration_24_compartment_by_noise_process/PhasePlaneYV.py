@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
+from brian2 import Hz, kHz, ms
 from matplotlib.collections import PathCollection
 from scipy.optimize import brentq
 from scipy.integrate import cumulative_trapezoid, solve_ivp
@@ -36,8 +37,9 @@ def _fixed_point_marker_style(index, color):
 
 def compute_phase_plane_coordinates(
         number_of_points=5000, *, tau_d=tau, tau_r=tL,
-        voltage_limits=(-68.0, -17.0)):
-    """Build the coordinates and vector field used by the 2D phase portrait."""
+        voltage_limits=(-68.0, -17.0),
+        reference_tau_d=tau, reference_rho=None):
+    """Build the fixed-input-rate phase plane, where ``s0`` scales with tau_D."""
     if tau_d <= 0.0 or tau_r <= 0.0:
         raise ValueError('tau_d and tau_r must be positive')
     if voltage_limits[0] >= voltage_limits[1] or voltage_limits[1] >= E:
@@ -45,17 +47,29 @@ def compute_phase_plane_coordinates(
             'voltage_limits must increase and remain below the NMDA reversal potential'
         )
     folds = [brentq(br, -65, -45), brentq(br, -45, -20)]
-    rho = np.mean([req(voltage) for voltage in folds])
-    roots = np.array([
-        brentq(lambda voltage: req(voltage) - rho, left, right)
-        for left, right in zip([L, *folds], [*folds, -1])
-    ])
+    if reference_rho is None:
+        reference_rho = np.mean([req(voltage) for voltage in folds])
+    if reference_tau_d <= 0.0:
+        raise ValueError('reference_tau_d must be positive')
+    rho = float(reference_rho) * tau_d / reference_tau_d
+
+    roots = []
+    for left, right in zip([L, *folds], [*folds, -1.0]):
+        f_left = req(left) - rho
+        f_right = req(right) - rho
+        if np.isclose(f_left, 0.0, atol=1e-12):
+            roots.append(left)
+        if f_left * f_right < 0.0:
+            roots.append(brentq(lambda value: req(value) - rho, left, right))
+    if np.isclose(req(-1.0) - rho, 0.0, atol=1e-12):
+        roots.append(-1.0)
+    roots = np.array(sorted(set(roots)))
     voltage = np.linspace(*voltage_limits, number_of_points)
     y = cumulative_trapezoid(
         1 / (-voltage * sig(voltage)), voltage, initial=0
     )
     unshifted_voltage_to_y = PchipInterpolator(voltage, y)
-    y -= unshifted_voltage_to_y(roots[1])
+    y -= unshifted_voltage_to_y(roots[1] if len(roots) == 3 else roots[0])
     voltage_to_y = PchipInterpolator(voltage, y)
     y_to_voltage = PchipInterpolator(y, voltage)
     time_scale_ratio = tau_d / tau_r
@@ -70,6 +84,8 @@ def compute_phase_plane_coordinates(
     return {
         'tau_d': float(tau_d),
         'tau_r': float(tau_r),
+        'reference_tau_d': float(reference_tau_d),
+        'reference_rho': float(reference_rho),
         'rho': rho,
         'roots_mV': roots,
         'voltage_mV': voltage,
@@ -106,6 +122,12 @@ def compute_saddle_separatrix(
             tau_d=tau_d, tau_r=tau_r
         )
     roots = phase_plane['roots_mV']
+    if len(roots) != 3:
+        return {
+            'branches': [], 'saddle': None, 'stable_eigenvalue': None,
+            'stable_eigenvector': None, 'jacobian': None,
+            'phase_plane': phase_plane,
+        }
     voltage_to_y = phase_plane['voltage_to_y']
     y_to_voltage = phase_plane['y_to_voltage']
     normalized_drift = phase_plane['normalized_drift']
@@ -178,9 +200,13 @@ def compute_saddle_separatrix(
 
 def create_nmda_phase_portrait(
         output_path='nmda_phase_portrait.png', *, tau_d=tau, tau_r=tL,
-        show_plot=True):
+        show_plot=True, reference_tau_d=tau,
+        reference_rho=None):
     """Compute, save, and optionally display the deterministic NMDA phase portrait."""
-    phase_plane = compute_phase_plane_coordinates(tau_d=tau_d, tau_r=tau_r)
+    phase_plane = compute_phase_plane_coordinates(
+        tau_d=tau_d, tau_r=tau_r,
+        reference_tau_d=reference_tau_d, reference_rho=reference_rho,
+    )
     rho = phase_plane['rho']
     roots = phase_plane['roots_mV']
     V = phase_plane['voltage_mV']
@@ -318,15 +344,78 @@ def _draw_nmda_2d_phase_plane(axis, result, *, show_legend=True):
         axis.legend(loc='lower right', framealpha=.95, fontsize=9)
 
 
+def _draw_nmda_2d_voltage_phase_plane(axis, result, *, show_legend=True):
+    """Draw one deterministic NMDA phase plane directly against voltage."""
+    voltage = result['voltage_mV']
+    drift = result['normalized_drift']
+    damping = result['normalized_damping']
+    velocity_limits = result['velocity_limits']
+    voltage_grid, velocity_grid = np.meshgrid(
+        np.linspace(voltage[0], voltage[-1], 29),
+        np.linspace(*velocity_limits, 25),
+    )
+
+    # dy/dV = 1 / (-V sigma(V)), so dV/ds = -V sigma(V) dy/ds.
+    d_voltage = -voltage_grid * sig(voltage_grid) * velocity_grid
+    d_velocity = drift(voltage_grid) - damping(voltage_grid) * velocity_grid
+    speed = np.hypot(d_voltage, d_velocity)
+    arrow_d_voltage = np.divide(
+        d_voltage, speed, out=np.zeros_like(d_voltage), where=speed > 0.0
+    )
+    arrow_d_velocity = np.divide(
+        d_velocity, speed, out=np.zeros_like(d_velocity), where=speed > 0.0
+    )
+    axis.quiver(
+        voltage_grid, velocity_grid, arrow_d_voltage, arrow_d_velocity,
+        color='#9aabb8', angles='xy', scale_units='xy', scale=3.5,
+        pivot='mid', width=.0024, headwidth=3.5, headlength=4,
+    )
+    axis.axhline(0.0, color='#657786', lw=1.0, label=r'$\dot V=0$')
+    velocity_nullcline = np.divide(
+        drift(voltage), damping(voltage),
+        out=np.full_like(voltage, np.nan),
+        where=np.abs(damping(voltage)) > .025,
+    )
+    velocity_nullcline[
+        (velocity_nullcline < velocity_limits[0])
+        | (velocity_nullcline > velocity_limits[1])
+    ] = np.nan
+    axis.plot(
+        voltage, velocity_nullcline, '--', color='#7851a9', lw=1.8,
+        label=r'$\dot v=0$',
+    )
+    for branch_index, branch in enumerate(result['separatrix']['branches']):
+        axis.plot(
+            result['y_to_voltage'](branch[:, 0]), branch[:, 1], ':',
+            color='#e07a1f', lw=2.8, zorder=5,
+            label='Separatrix' if branch_index == 0 else None,
+        )
+    for index, (root, color) in enumerate(zip(
+            result['roots_mV'], ['#007b6c', '#bc4936', '#007b6c'])):
+        axis.scatter(
+            root, 0.0, s=48, zorder=6,
+            **_fixed_point_marker_style(index, color),
+        )
+    axis.set(
+        xlim=(voltage[0], voltage[-1]), ylim=velocity_limits,
+        xlabel=r'Membrane voltage $V$ (mV)',
+        ylabel=r'Normalized velocity $v$',
+        title=rf'$\tau_D={result["tau_d"]:g}$',
+    )
+    axis.spines[['top', 'right']].set_visible(False)
+    if show_legend:
+        axis.legend(loc='lower right', framealpha=.95, fontsize=9)
+
+
 def create_nmda_phase_portraits(
         tau_d_values=(0.2, 1.0, 10.0, 30.0),
         output_path='nmda_phase_portraits.png', *, tau_r=tL, show_plot=True,
         figure_title='Deterministic NMDA dynamics',
-        voltage_limits=(-68.0, -17.0), show_voltage_axis=False,
-        velocity_limits=(-3.0, 3.0)):
+        voltage_limits=(-68.0, -17.0),
+        velocity_limits=(-3.0, 3.0),
+        reference_tau_d=tau, reference_rho=None):
     """Create a 2-by-2 comparison of deterministic NMDA dynamics by tau_D."""
-    if len(tau_d_values) != 4:
-        raise ValueError('tau_d_values must contain exactly four values')
+
     if velocity_limits[0] >= velocity_limits[1]:
         raise ValueError('velocity_limits must be strictly increasing')
     figure, axes_grid = plt.subplots(
@@ -338,7 +427,9 @@ def create_nmda_phase_portraits(
     axes = list(axes_grid.flat)
     for index, (axis, tau_d) in enumerate(zip(axes, tau_d_values)):
         result = compute_phase_plane_coordinates(
-            tau_d=tau_d, tau_r=tau_r, voltage_limits=voltage_limits
+            tau_d=tau_d, tau_r=tau_r, voltage_limits=voltage_limits,
+            reference_tau_d=reference_tau_d,
+            reference_rho=reference_rho,
         )
         result['velocity_limits'] = tuple(velocity_limits)
         result['separatrix'] = compute_saddle_separatrix(
@@ -346,15 +437,9 @@ def create_nmda_phase_portraits(
             velocity_limit=max(abs(value) for value in velocity_limits),
         )
         results.append(result)
-        _draw_nmda_2d_phase_plane(axis, result, show_legend=index == 0)
-        if show_voltage_axis:
-            secondary_axis = axis.secondary_xaxis(
-                'top',
-                functions=(result['y_to_voltage'], result['voltage_to_y']),
-            )
-            secondary_axis.set_xticks([-100.0, -70.0, -40.0, -10.0, -1.0])
-            secondary_axis.set_xlabel(r'Membrane voltage $V$ (mV)')
-            axis.set_title(rf'$\tau_D={tau_d:g}$', y=.88)
+        _draw_nmda_2d_voltage_phase_plane(
+            axis, result, show_legend=index == 0
+        )
     output_path = Path(output_path)
     figure.savefig(output_path, dpi=175, bbox_inches='tight')
     if show_plot:
@@ -365,7 +450,9 @@ def create_nmda_phase_portraits(
 def create_nmda_phase_portrais_additive_noise_transformation(
         tau_d_values=(0.2, 1.0, 10.0, 30.0),
         output_path='nmda_phase_portraits_additive_noise_transformation.png',
-        *, tau_r=tL, show_plot=True):
+        *, tau_r=tL, show_plot=True,
+        voltage_limits=(-68.0, -17.0), velocity_limits=(-3.0, 3.0),
+        reference_tau_d=tau, reference_rho=None):
     r"""Plot the NMDA phase portraits after the additive-noise transform.
 
     In the module's normalized units (``E_E=E=0``), the transformation is
@@ -383,26 +470,796 @@ def create_nmda_phase_portrais_additive_noise_transformation(
     The misspelling ``portrais`` is retained in the public name requested by
     the plotting workflow.  The correctly spelled alias below is equivalent.
     """
-    return create_nmda_phase_portraits(
-        tau_d_values=tau_d_values,
-        output_path=output_path,
-        tau_r=tau_r,
-        show_plot=show_plot,
-        figure_title='NMDA dynamics in additive-noise coordinate $y$',
+    if velocity_limits[0] >= velocity_limits[1]:
+        raise ValueError('velocity_limits must be strictly increasing')
+    figure, axes_grid = plt.subplots(
+        2, 2, figsize=(12.0, 9.0), sharex=True, sharey=True,
+        layout='constrained',
     )
+    figure.suptitle(
+        'NMDA dynamics in additive-noise coordinate $y$',
+        fontsize=20, fontweight='bold',
+    )
+    results = []
+    axes = list(axes_grid.flat)
+    for index, (axis, tau_d) in enumerate(zip(axes, tau_d_values)):
+        result = compute_phase_plane_coordinates(
+            tau_d=tau_d, tau_r=tau_r, voltage_limits=voltage_limits,
+            reference_tau_d=reference_tau_d,
+            reference_rho=reference_rho,
+        )
+        result['velocity_limits'] = tuple(velocity_limits)
+        result['separatrix'] = compute_saddle_separatrix(
+            tau_d=tau_d, tau_r=tau_r, phase_plane=result,
+            velocity_limit=max(abs(value) for value in velocity_limits),
+        )
+        results.append(result)
+        _draw_nmda_2d_phase_plane(axis, result, show_legend=index == 0)
+    output_path = Path(output_path)
+    figure.savefig(output_path, dpi=175, bbox_inches='tight')
+    if show_plot:
+        plt.show()
+    return results, figure, axes, output_path
 
 
 def create_nmda_phase_portraits_additive_noise_transformation(
         tau_d_values=(0.2, 1.0, 10.0, 30.0),
         output_path='nmda_phase_portraits_additive_noise_transformation.png',
-        *, tau_r=tL, show_plot=True):
+        *, tau_r=tL, show_plot=True, **kwargs):
     """Correctly spelled alias for the additive-noise phase portraits."""
     return create_nmda_phase_portrais_additive_noise_transformation(
         tau_d_values=tau_d_values,
         output_path=output_path,
         tau_r=tau_r,
         show_plot=show_plot,
+        **kwargs,
     )
+
+
+def compute_nmda_diffusion_phase_plane(
+        tau_d, *, voltage_limits=(-100.0, -1.0), z_limits=(-20.0, 20.0),
+        grid_shape=(29, 19), nullcline_points=1000,
+        leak_rate=232.08683164176994 * Hz,
+        nmda_rate=105.78918548771668 * Hz,
+        n_inputs=10, r_e=25.0 * Hz, tau_rise=2.04109144 * ms,
+        alpha=0.46920177 * kHz, w_x=1.0, saddle_offset=1e-6):
+    r"""Compute the deterministic ``(V,z)`` diffusion phase plane.
+
+    Time is measured in ms, voltage in mV, and ``z`` is the centered NMDA
+    activation.  The fixed-input-rate normalization is used:
+
+    ``C_x = alpha w_x tau_r``, ``s_0 = C_x N r_e tau_D`` and
+    ``D_s = N r_e C_x**2 tau_D**2 / 2``.
+
+    The public time and rate parameters are Brian2 quantities.  They are
+    converted here to ms and inverse ms for the numerical phase plane.
+
+    ``leak_rate`` is ``g_L/C_m`` and ``nmda_rate`` is ``gbar/C_m``, both in
+    inverse ms.  The stochastic forcing determines ``D_s`` but vanishes from
+    the deterministic phase-plane vector field.
+    """
+    tau_d_ms = float(tau_d / ms)
+    r_e_hz = float(r_e / Hz)
+    r_e_per_ms = float(r_e / kHz)
+    tau_rise_ms = float(tau_rise / ms)
+    alpha_per_ms = float(alpha / kHz)
+    leak_per_ms = float(leak_rate / kHz)
+    nmda_per_ms = float(nmda_rate / kHz)
+    if tau_d_ms <= 0.0:
+        raise ValueError('tau_d must be positive')
+    if (n_inputs <= 0 or r_e_hz <= 0.0 or tau_rise_ms <= 0.0
+            or alpha_per_ms <= 0.0 or w_x <= 0.0):
+        raise ValueError('N, r_e, tau_rise, alpha, and w_x must be positive')
+    if grid_shape[0] < 2 or grid_shape[1] < 2:
+        raise ValueError('both grid dimensions must be at least 2')
+    if voltage_limits[0] >= voltage_limits[1] or z_limits[0] >= z_limits[1]:
+        raise ValueError('phase-plane limits must be strictly increasing')
+
+    c_x = alpha_per_ms * w_x * tau_rise_ms
+    s_0 = c_x * n_inputs * r_e_per_ms * tau_d_ms
+    d_s = n_inputs * r_e_per_ms * c_x ** 2 * tau_d_ms ** 2 / 2.0
+
+    def f(voltage):
+        voltage = np.asarray(voltage)
+        return (
+            -leak_per_ms * (voltage - L)
+            -nmda_per_ms * s_0 * sig(voltage) * (voltage - E)
+        )
+
+    def g(voltage):
+        voltage = np.asarray(voltage)
+        return -nmda_per_ms * sig(voltage) * (voltage - E)
+
+    voltage_grid, z_grid = np.meshgrid(
+        np.linspace(*voltage_limits, grid_shape[0]),
+        np.linspace(*z_limits, grid_shape[1]),
+    )
+    d_voltage = f(voltage_grid) + g(voltage_grid) * z_grid
+    d_z = -z_grid / tau_d_ms
+    speed = np.hypot(d_voltage, d_z)
+    arrow_d_voltage = np.divide(
+        d_voltage, speed, out=np.zeros_like(d_voltage), where=speed > 0.0
+    )
+    arrow_d_z = np.divide(
+        d_z, speed, out=np.zeros_like(d_z), where=speed > 0.0
+    )
+
+    root_grid = np.linspace(*voltage_limits, 10001)
+    root_values = f(root_grid)
+    roots = []
+    for left, right, f_left, f_right in zip(
+            root_grid[:-1], root_grid[1:], root_values[:-1], root_values[1:]):
+        if np.isclose(f_left, 0.0, atol=1e-12):
+            roots.append(left)
+        elif f_left * f_right < 0.0:
+            roots.append(brentq(f, left, right))
+    if np.isclose(root_values[-1], 0.0, atol=1e-12):
+        roots.append(root_grid[-1])
+    roots = np.array(sorted(set(np.round(roots, 12))))
+    fixed_points = np.column_stack((roots, np.zeros_like(roots)))
+
+    nullcline_voltage = np.linspace(*voltage_limits, nullcline_points)
+    nullcline_g = g(nullcline_voltage)
+    z_voltage_nullcline = np.divide(
+        -f(nullcline_voltage), nullcline_g,
+        out=np.full_like(nullcline_voltage, np.nan),
+        where=np.abs(nullcline_g) > 1e-12,
+    )
+
+    separatrix_branches = []
+    stable_eigenvalue = None
+    stable_eigenvector = None
+    if len(roots) == 3:
+        saddle_voltage = roots[1]
+        voltage_delta = 1e-4
+        f_prime = float(
+            (f(saddle_voltage + voltage_delta)
+             - f(saddle_voltage - voltage_delta))
+            / (2.0 * voltage_delta)
+        )
+        jacobian = np.array([
+            [f_prime, float(g(saddle_voltage))],
+            [0.0, -1.0 / tau_d_ms],
+        ])
+        eigenvalues, eigenvectors = np.linalg.eig(jacobian)
+        stable_indices = np.flatnonzero(eigenvalues.real < 0.0)
+        # The middle voltage root supplies one unstable and one stable mode.
+        stable_index = stable_indices[np.argmin(eigenvalues[stable_indices].real)]
+        stable_eigenvalue = float(eigenvalues[stable_index].real)
+        stable_eigenvector = eigenvectors[:, stable_index].real
+        stable_eigenvector /= np.linalg.norm(stable_eigenvector)
+
+        def vector_field(_time, state):
+            voltage, z_value = state
+            return np.array([
+                f(voltage) + g(voltage) * z_value,
+                -z_value / tau_d_ms,
+            ])
+
+        def boundary_event(_time, state):
+            voltage, z_value = state
+            return min(
+                voltage - voltage_limits[0], voltage_limits[1] - voltage,
+                z_value - z_limits[0], z_limits[1] - z_value,
+            )
+
+        boundary_event.terminal = True
+        boundary_event.direction = 0
+        saddle = np.array([saddle_voltage, 0.0])
+        for sign in (-1.0, 1.0):
+            solution = solve_ivp(
+                vector_field, (0.0, -25.0 * tau_d_ms),
+                saddle + sign * saddle_offset * stable_eigenvector,
+                events=boundary_event, max_step=min(tau_d_ms / 40.0, 0.1),
+                rtol=1e-9, atol=1e-11,
+            )
+            if not solution.success:
+                raise RuntimeError(solution.message)
+            separatrix_branches.append(solution.y.T)
+
+    return {
+        'tau_d': tau_d_ms, 'tau_d_quantity': tau_d,
+        's_0': float(s_0), 'd_s': float(d_s),
+        'n_inputs': int(n_inputs),
+        'r_e': r_e, 'r_e_hz': r_e_hz, 'r_e_per_ms': r_e_per_ms,
+        'tau_rise_quantity': tau_rise, 'tau_rise': tau_rise_ms,
+        'alpha_quantity': alpha, 'alpha': alpha_per_ms,
+        'w_x': float(w_x), 'c_x': float(c_x),
+        'leak_rate_quantity': leak_rate, 'leak_rate': leak_per_ms,
+        'nmda_rate_quantity': nmda_rate, 'nmda_rate': nmda_per_ms,
+        'f': f, 'g': g, 'voltage_grid': voltage_grid, 'z_grid': z_grid,
+        'd_voltage': d_voltage, 'd_z': d_z,
+        'arrow_d_voltage': arrow_d_voltage, 'arrow_d_z': arrow_d_z,
+        'nullcline_voltage': nullcline_voltage,
+        'z_voltage_nullcline': z_voltage_nullcline,
+        'fixed_points': fixed_points,
+        'separatrix_branches': separatrix_branches,
+        'stable_eigenvalue': stable_eigenvalue,
+        'stable_eigenvector': stable_eigenvector,
+        'voltage_limits': tuple(voltage_limits), 'z_limits': tuple(z_limits),
+    }
+
+
+def _draw_nmda_diffusion_phase_plane(axis, result, *, show_legend=True):
+    """Draw one diffusion-approximation phase plane in ``(V,z)``."""
+    axis.quiver(
+        result['voltage_grid'], result['z_grid'], result['arrow_d_voltage'],
+        result['arrow_d_z'], color='#9aabb8', angles='uv', scale_units='width',
+        scale=50.0, pivot='mid', width=.0024, headwidth=3.5, headlength=4,
+    )
+    axis.axhline(0.0, color='#657786', lw=1.0, label=r'$\dot z=0$')
+    axis.plot(
+        result['nullcline_voltage'], result['z_voltage_nullcline'],
+        '--', color='#7851a9',
+        lw=1.8, label=r'$\dot V=0:\ z=-f(V)/g(V)$',
+    )
+    for branch_index, branch in enumerate(result['separatrix_branches']):
+        axis.plot(
+            branch[:, 0], branch[:, 1], '-', color='#e07a1f', lw=2.8,
+            zorder=5, label='Separatrix' if branch_index == 0 else None,
+        )
+    for index, (point, color) in enumerate(zip(
+            result['fixed_points'], ['#007b6c', '#bc4936', '#007b6c'])):
+        axis.scatter(
+            *point, s=48, zorder=6,
+            **_fixed_point_marker_style(index, color),
+        )
+    axis.set(
+        xlim=result['voltage_limits'], ylim=result['z_limits'],
+        xlabel=r'Membrane voltage $V$ (mV)', ylabel=r'NMDA fluctuation $z$',
+    )
+    axis.set_title(
+        rf'$\tau_D={result["tau_d"]:.2f}\,\mathrm{{ms}}$, '
+        rf'$s_0={result["s_0"]:.2f}$, '
+        rf'$D_s={result["d_s"]:.2f}\,\mathrm{{ms}}$',
+        fontsize=11,
+    )
+    axis.spines[['top', 'right']].set_visible(False)
+    if show_legend:
+        axis.legend(loc='lower left', framealpha=.95, fontsize=9)
+
+
+def create_nmda_diffusion_phase_portraits(
+        tau_d_values=(20.0 * ms, 70.0 * ms, 100.0 * ms, 200.0 * ms),
+        output_path='nmda_diffusion_phase_portraits.png', *, show_plot=True,
+        voltage_limits=(-100.0, -1.0), z_limits=(-20.0, 20.0), **parameters):
+    """Create a four-panel ``(V,z)`` diffusion-approximation comparison."""
+    if len(tau_d_values) != 4:
+        raise ValueError('tau_d_values must contain exactly four values')
+    figure, axes_grid = plt.subplots(
+        2, 2, figsize=(13.0, 10.0), sharex=True, sharey=True,
+    )
+    figure.subplots_adjust(top=.80, hspace=.30, wspace=.10)
+    figure.suptitle(
+        'NMDA diffusion approximation in $(V,z)$',
+        fontsize=20, fontweight='bold', y=.98,
+    )
+    axes = list(axes_grid.flat)
+    results = []
+    for index, (axis, tau_d) in enumerate(zip(axes, tau_d_values)):
+        result = compute_nmda_diffusion_phase_plane(
+            tau_d, voltage_limits=voltage_limits, z_limits=z_limits,
+            **parameters,
+        )
+        results.append(result)
+        _draw_nmda_diffusion_phase_plane(
+            axis, result, show_legend=index == 0
+        )
+    configuration = results[0]
+    figure.text(
+        .5, .925,
+        (
+            rf'$N={configuration["n_inputs"]:.2f}$, '
+            rf'$r_e={configuration["r_e_hz"]:.2f}\,\mathrm{{Hz}}$, '
+            rf'$\alpha={configuration["alpha"] * 1000.0:.2f}\,\mathrm{{Hz}}$, '
+            rf'$w_x={configuration["w_x"]:.2f}$, '
+            rf'$\tau_r={configuration["tau_rise"]:.2f}\,\mathrm{{ms}}$, '
+            rf'$C_x={configuration["c_x"]:.2f}$' '\n'
+            rf'$g_L/C_m={configuration["leak_rate"]:.2f}\,\mathrm{{ms}}^{{-1}}$, '
+            rf'$\bar g/C_m={configuration["nmda_rate"]:.2f}\,\mathrm{{ms}}^{{-1}}$, '
+            rf'$E_L={L:.2f}\,\mathrm{{mV}}$, '
+            rf'$E_E={E:.2f}\,\mathrm{{mV}}$, '
+            rf'$A={A:.2f}$, $B={B:.2f}\,\mathrm{{mV}}^{{-1}}$'
+        ),
+        ha='center', va='top', fontsize=9,
+    )
+    output_path = Path(output_path)
+    figure.savefig(output_path, dpi=175, bbox_inches='tight')
+    if show_plot:
+        plt.show()
+    return results, figure, axes, output_path
+
+
+def create_nmda_diffusion_phase_portraits_by_input_rate(
+        r_e_values=(18.0 * Hz, 19.0 * Hz, 20.0 * Hz, 21.0 * Hz),
+        tau_d=70.0 * ms,
+        output_path='nmda_diffusion_phase_portraits_by_input_rate.png', *,
+        show_plot=True, voltage_limits=(-100.0, -1.0),
+        z_limits=(-20.0, 20.0), **parameters):
+    """Create four ``(V,z)`` phase planes while varying input rate.
+
+    ``tau_d`` and all other biophysical parameters are held fixed.  Each
+    Brian2 rate quantity changes both ``s_0`` and ``D_s`` through the
+    fixed-input-rate normalization.
+    """
+    if len(r_e_values) != 4:
+        raise ValueError('r_e_values must contain exactly four values')
+    figure, axes_grid = plt.subplots(
+        2, 2, figsize=(13.0, 10.0), sharex=True, sharey=True,
+    )
+    figure.subplots_adjust(top=.80, hspace=.30, wspace=.10)
+    figure.suptitle(
+        'NMDA diffusion approximation across input rates',
+        fontsize=20, fontweight='bold', y=.98,
+    )
+    axes = list(axes_grid.flat)
+    results = []
+    for index, (axis, r_e) in enumerate(zip(axes, r_e_values)):
+        result = compute_nmda_diffusion_phase_plane(
+            tau_d, r_e=r_e, voltage_limits=voltage_limits,
+            z_limits=z_limits, **parameters,
+        )
+        results.append(result)
+        _draw_nmda_diffusion_phase_plane(
+            axis, result, show_legend=index == 0,
+        )
+        axis.set_title(
+            rf'$r_e={result["r_e_hz"]:.2f}\,\mathrm{{Hz}}$, '
+            rf'$s_0={result["s_0"]:.2f}$, '
+            rf'$D_s={result["d_s"]:.2f}\,\mathrm{{ms}}$',
+            fontsize=11,
+        )
+
+    configuration = results[0]
+    figure.text(
+        .5, .925,
+        (
+            rf'$\tau_D={configuration["tau_d"]:.2f}\,\mathrm{{ms}}$, '
+            rf'$N={configuration["n_inputs"]:.2f}$, '
+            rf'$\alpha={configuration["alpha"] * 1000.0:.2f}\,\mathrm{{Hz}}$, '
+            rf'$w_x={configuration["w_x"]:.2f}$, '
+            rf'$\tau_r={configuration["tau_rise"]:.2f}\,\mathrm{{ms}}$, '
+            rf'$C_x={configuration["c_x"]:.2f}$' '\n'
+            rf'$g_L/C_m={configuration["leak_rate"]:.2f}\,\mathrm{{ms}}^{{-1}}$, '
+            rf'$\bar g/C_m={configuration["nmda_rate"]:.2f}\,\mathrm{{ms}}^{{-1}}$, '
+            rf'$E_L={L:.2f}\,\mathrm{{mV}}$, '
+            rf'$E_E={E:.2f}\,\mathrm{{mV}}$, '
+            rf'$A={A:.2f}$, $B={B:.2f}\,\mathrm{{mV}}^{{-1}}$'
+        ),
+        ha='center', va='top', fontsize=9,
+    )
+    output_path = Path(output_path)
+    figure.savefig(output_path, dpi=175, bbox_inches='tight')
+    if show_plot:
+        plt.show()
+    return results, figure, axes, output_path
+
+
+def compute_nmda_diffusion_additive_noise_phase_plane(
+        tau_d, *, y_limits=None, reference_voltage=L, **parameters):
+    r"""Transform the diffusion phase plane from ``(V,z)`` to ``(y,z)``.
+
+    The coordinate is constructed from ``Y'(V)=1/g(V)`` and uses the common
+    convention ``Y(reference_voltage)=0``.  The reference therefore does not
+    move with input rate.  Hence the deterministic transformed system is exactly
+    ``dy/dt = h(y) + z`` and ``dz/dt = -z/tau_D``, with
+    ``h(Y(V)) = f(V)/g(V)``.
+    """
+    result_vz = compute_nmda_diffusion_phase_plane(tau_d, **parameters)
+    voltage_limits = result_vz['voltage_limits']
+    transform_voltage = np.linspace(*voltage_limits, 5000)
+    transform_g = result_vz['g'](transform_voltage)
+    if np.any(np.abs(transform_g) <= 1e-12):
+        raise ValueError('g(V) must be nonzero throughout voltage_limits')
+    transform_y = cumulative_trapezoid(
+        1.0 / transform_g, transform_voltage, initial=0.0,
+    )
+    reference_voltage = float(reference_voltage)
+    if not voltage_limits[0] <= reference_voltage <= voltage_limits[1]:
+        raise ValueError('reference_voltage must lie inside voltage_limits')
+    unshifted_voltage_to_y = PchipInterpolator(
+        transform_voltage, transform_y,
+    )
+    transform_y -= float(unshifted_voltage_to_y(reference_voltage))
+    voltage_to_y = PchipInterpolator(transform_voltage, transform_y)
+    y_to_voltage = PchipInterpolator(transform_y, transform_voltage)
+    if y_limits is None:
+        y_limits = (float(transform_y[0]), float(transform_y[-1]))
+    y_limits = tuple(float(limit) for limit in y_limits)
+    if y_limits[0] >= y_limits[1]:
+        raise ValueError('y_limits must be strictly increasing')
+    if y_limits[0] < transform_y[0] or y_limits[1] > transform_y[-1]:
+        raise ValueError(
+            'y_limits must lie inside the transformed voltage interval'
+        )
+
+    y_grid, z_grid = np.meshgrid(
+        np.linspace(*y_limits, result_vz['voltage_grid'].shape[1]),
+        np.linspace(*result_vz['z_limits'], result_vz['z_grid'].shape[0]),
+    )
+    grid_voltage = y_to_voltage(y_grid)
+    h_grid = result_vz['f'](grid_voltage) / result_vz['g'](grid_voltage)
+    d_y = h_grid + z_grid
+    d_z = -z_grid / result_vz['tau_d']
+    speed = np.hypot(d_y, d_z)
+    arrow_d_y = np.divide(
+        d_y, speed, out=np.zeros_like(d_y), where=speed > 0.0,
+    )
+    arrow_d_z = np.divide(
+        d_z, speed, out=np.zeros_like(d_z), where=speed > 0.0,
+    )
+
+    nullcline_voltage = result_vz['nullcline_voltage']
+    nullcline_y = voltage_to_y(nullcline_voltage)
+    h_nullcline = (
+        result_vz['f'](nullcline_voltage)
+        / result_vz['g'](nullcline_voltage)
+    )
+    z_y_nullcline = -h_nullcline
+    voltage_fixed_points = result_vz['fixed_points'].copy()
+    fixed_points = np.column_stack((
+        voltage_to_y(voltage_fixed_points[:, 0]),
+        voltage_fixed_points[:, 1],
+    ))
+    separatrix_branches = [
+        np.column_stack((
+            voltage_to_y(np.clip(branch[:, 0], *voltage_limits)),
+            branch[:, 1],
+        ))
+        for branch in result_vz['separatrix_branches']
+    ]
+    return {
+        **result_vz,
+        'voltage_fixed_points': voltage_fixed_points,
+        'fixed_points': fixed_points,
+        'transform_voltage': transform_voltage,
+        'transform_y': transform_y,
+        'voltage_to_y': voltage_to_y,
+        'y_to_voltage': y_to_voltage,
+        'reference_voltage': reference_voltage,
+        'y_limits': y_limits,
+        'y_grid': y_grid,
+        'z_grid': z_grid,
+        'h_grid': h_grid,
+        'd_y': d_y,
+        'd_z': d_z,
+        'arrow_d_y': arrow_d_y,
+        'arrow_d_z': arrow_d_z,
+        'nullcline_y': nullcline_y,
+        'h_nullcline': h_nullcline,
+        'z_y_nullcline': z_y_nullcline,
+        'separatrix_branches': separatrix_branches,
+    }
+
+
+def _draw_nmda_diffusion_additive_noise_phase_plane(
+        axis, result, *, show_legend=True):
+    """Draw one transformed diffusion phase plane in ``(y,z)``."""
+    axis.quiver(
+        result['y_grid'], result['z_grid'], result['arrow_d_y'],
+        result['arrow_d_z'], color='#9aabb8', angles='uv', scale_units='width',
+        scale=50.0, pivot='mid', width=.0024, headwidth=3.5, headlength=4,
+    )
+    axis.axhline(0.0, color='#657786', lw=1.0, label=r'$\dot z=0$')
+    visible = (
+        np.isfinite(result['z_y_nullcline'])
+        & (result['nullcline_y'] >= result['y_limits'][0])
+        & (result['nullcline_y'] <= result['y_limits'][1])
+        & (result['z_y_nullcline'] >= result['z_limits'][0])
+        & (result['z_y_nullcline'] <= result['z_limits'][1])
+    )
+    axis.plot(
+        result['nullcline_y'][visible], result['z_y_nullcline'][visible],
+        '--', color='#7851a9', lw=1.8,
+        label=r'$\dot y=0:\ z=-h(y)$',
+    )
+    for branch_index, branch in enumerate(result['separatrix_branches']):
+        axis.plot(
+            branch[:, 0], branch[:, 1], '-', color='#e07a1f', lw=2.8,
+            zorder=5, label='Separatrix' if branch_index == 0 else None,
+        )
+    for index, (point, color) in enumerate(zip(
+            result['fixed_points'], ['#007b6c', '#bc4936', '#007b6c'])):
+        axis.scatter(
+            *point, s=48, zorder=6,
+            **_fixed_point_marker_style(index, color),
+        )
+    axis.set(
+        xlim=result['y_limits'], ylim=result['z_limits'],
+        xlabel=r'Additive-noise coordinate $y$ (ms)',
+        ylabel=r'NMDA fluctuation $z$',
+    )
+    voltage_axis = axis.secondary_xaxis(
+        'top', functions=(result['y_to_voltage'], result['voltage_to_y']),
+    )
+    voltage_axis.set_xlabel(r'Equivalent membrane voltage $V$ (mV)', fontsize=9)
+    voltage_axis.tick_params(labelsize=8)
+    axis.spines[['top', 'right']].set_visible(False)
+    if show_legend:
+        axis.legend(loc='lower left', framealpha=.95, fontsize=9)
+
+
+def create_nmda_diffusion_additive_noise_phase_portraits(
+        r_e_values=(17.0 * Hz, 18.0 * Hz, 19.0 * Hz, 20.0 * Hz),
+        tau_d=70.0 * ms,
+        output_path='nmda_diffusion_additive_noise_phase_portraits.png', *,
+        show_plot=True, voltage_limits=(-100.0, -1.0),
+        y_limits=None, z_limits=(-7.5, 7.5), reference_voltage=L,
+        **parameters):
+    """Compare four input rates after the multiplicative-noise transform."""
+    if len(r_e_values) != 4:
+        raise ValueError('r_e_values must contain exactly four values')
+    figure, axes_grid = plt.subplots(
+        2, 2, figsize=(13.0, 10.0), sharex=True, sharey=True,
+    )
+    figure.subplots_adjust(top=.80, hspace=.30, wspace=.10)
+    figure.suptitle(
+        'NMDA diffusion approximation in additive-noise coordinates',
+        fontsize=20, fontweight='bold', y=.98,
+    )
+    axes = list(axes_grid.flat)
+    results = []
+    for index, (axis, r_e) in enumerate(zip(axes, r_e_values)):
+        result = compute_nmda_diffusion_additive_noise_phase_plane(
+            tau_d, r_e=r_e, voltage_limits=voltage_limits,
+            y_limits=y_limits, z_limits=z_limits,
+            reference_voltage=reference_voltage, **parameters,
+        )
+        results.append(result)
+        _draw_nmda_diffusion_additive_noise_phase_plane(
+            axis, result, show_legend=index == 0,
+        )
+        axis.set_title(
+            rf'$r_e={result["r_e_hz"]:.2f}\,\mathrm{{Hz}}$, '
+            rf'$s_0={result["s_0"]:.2f}$, '
+            rf'$D_s={result["d_s"]:.2f}\,\mathrm{{ms}}$',
+            fontsize=11,
+        )
+    configuration = results[0]
+    figure.text(
+        .5, .925,
+        (
+            rf'$\tau_D={configuration["tau_d"]:.2f}\,\mathrm{{ms}}$, '
+            rf'$N={configuration["n_inputs"]:.2f}$, '
+            rf'$\alpha={configuration["alpha"] * 1000.0:.2f}\,\mathrm{{Hz}}$, '
+            rf'$w_x={configuration["w_x"]:.2f}$, '
+            rf'$\tau_r={configuration["tau_rise"]:.2f}\,\mathrm{{ms}}$, '
+            rf'$C_x={configuration["c_x"]:.2f}$' '\n'
+            rf'$g_L/C_m={configuration["leak_rate"]:.2f}\,\mathrm{{ms}}^{{-1}}$, '
+            rf'$\bar g/C_m={configuration["nmda_rate"]:.2f}\,\mathrm{{ms}}^{{-1}}$, '
+            rf'$E_L={L:.2f}\,\mathrm{{mV}}$, '
+            rf'$E_E={E:.2f}\,\mathrm{{mV}}$, '
+            rf'$A={A:.2f}$, $B={B:.2f}\,\mathrm{{mV}}^{{-1}}$'
+        ),
+        ha='center', va='top', fontsize=9,
+    )
+    output_path = Path(output_path)
+    figure.savefig(output_path, dpi=175, bbox_inches='tight')
+    if show_plot:
+        plt.show()
+    return results, figure, axes, output_path
+
+
+def compute_nmda_normalized_diffusion_phase_plane(
+        tau_d, *, x_limits=None, **parameters):
+    r"""Compute the dimensionless NMDA diffusion phase plane in ``(X,z)``.
+
+    With ``tau_m=C_m/g_L`` and ``T=t/tau_m``, the normalized coordinate is
+
+    ``X(V) = tau_m**-1 * integral[V_0, V] du/g(u)``.
+
+    ``V_0`` is the middle (saddle) fixed point in the bistable regime.  In a
+    monostable panel, where no middle fixed point exists, the unique fixed
+    point is used as the origin.  The deterministic normalized system is
+
+    ``dX/dT = H(X) + z`` and ``dz/dT = -z/tau_hat``,
+
+    where ``H(X(V))=f(V)/g(V)``, ``tau_hat=tau_D/tau_m`` and
+    ``D_hat=D_s/tau_m``.
+    """
+    result_vz = compute_nmda_diffusion_phase_plane(tau_d, **parameters)
+    voltage_limits = result_vz['voltage_limits']
+    voltage_fixed_points = result_vz['fixed_points'].copy()
+    if len(voltage_fixed_points) == 3:
+        reference_voltage = float(voltage_fixed_points[1, 0])
+        reference_fixed_point_kind = 'middle saddle'
+    elif len(voltage_fixed_points) == 1:
+        reference_voltage = float(voltage_fixed_points[0, 0])
+        reference_fixed_point_kind = 'unique'
+    else:
+        raise ValueError(
+            'normalized coordinate requires either one or three fixed points'
+        )
+
+    tau_m = 1.0 / result_vz['leak_rate']
+    tau_hat = result_vz['tau_d'] / tau_m
+    d_hat = result_vz['d_s'] / tau_m
+    transform_voltage = np.linspace(*voltage_limits, 5000)
+    transform_g = result_vz['g'](transform_voltage)
+    if np.any(np.abs(transform_g) <= 1e-12):
+        raise ValueError('g(V) must be nonzero throughout voltage_limits')
+    transform_x = cumulative_trapezoid(
+        1.0 / (tau_m * transform_g), transform_voltage, initial=0.0,
+    )
+    unshifted_voltage_to_x = PchipInterpolator(
+        transform_voltage, transform_x,
+    )
+    transform_x -= float(unshifted_voltage_to_x(reference_voltage))
+    voltage_to_x = PchipInterpolator(transform_voltage, transform_x)
+    x_to_voltage = PchipInterpolator(transform_x, transform_voltage)
+
+    if x_limits is None:
+        x_limits = (float(transform_x[0]), float(transform_x[-1]))
+    x_limits = tuple(float(limit) for limit in x_limits)
+    if x_limits[0] >= x_limits[1]:
+        raise ValueError('x_limits must be strictly increasing')
+    if x_limits[0] < transform_x[0] or x_limits[1] > transform_x[-1]:
+        raise ValueError(
+            'x_limits must lie inside the transformed voltage interval'
+        )
+
+    x_grid, z_grid = np.meshgrid(
+        np.linspace(*x_limits, result_vz['voltage_grid'].shape[1]),
+        np.linspace(*result_vz['z_limits'], result_vz['z_grid'].shape[0]),
+    )
+    grid_voltage = x_to_voltage(x_grid)
+    h_grid = result_vz['f'](grid_voltage) / result_vz['g'](grid_voltage)
+    d_x = h_grid + z_grid
+    d_z = -z_grid / tau_hat
+    speed = np.hypot(d_x, d_z)
+    arrow_d_x = np.divide(
+        d_x, speed, out=np.zeros_like(d_x), where=speed > 0.0,
+    )
+    arrow_d_z = np.divide(
+        d_z, speed, out=np.zeros_like(d_z), where=speed > 0.0,
+    )
+
+    nullcline_voltage = result_vz['nullcline_voltage']
+    nullcline_x = voltage_to_x(nullcline_voltage)
+    h_nullcline = (
+        result_vz['f'](nullcline_voltage)
+        / result_vz['g'](nullcline_voltage)
+    )
+    z_x_nullcline = -h_nullcline
+    fixed_points = np.column_stack((
+        voltage_to_x(voltage_fixed_points[:, 0]),
+        voltage_fixed_points[:, 1],
+    ))
+    separatrix_branches = [
+        np.column_stack((
+            voltage_to_x(np.clip(branch[:, 0], *voltage_limits)),
+            branch[:, 1],
+        ))
+        for branch in result_vz['separatrix_branches']
+    ]
+    return {
+        **result_vz,
+        'voltage_fixed_points': voltage_fixed_points,
+        'fixed_points': fixed_points,
+        'tau_m': float(tau_m),
+        'tau_hat': float(tau_hat),
+        'd_hat': float(d_hat),
+        'reference_voltage': reference_voltage,
+        'reference_fixed_point_kind': reference_fixed_point_kind,
+        'transform_voltage': transform_voltage,
+        'transform_x': transform_x,
+        'voltage_to_x': voltage_to_x,
+        'x_to_voltage': x_to_voltage,
+        'x_limits': x_limits,
+        'x_grid': x_grid,
+        'z_grid': z_grid,
+        'h_grid': h_grid,
+        'd_x': d_x,
+        'd_z': d_z,
+        'arrow_d_x': arrow_d_x,
+        'arrow_d_z': arrow_d_z,
+        'nullcline_x': nullcline_x,
+        'h_nullcline': h_nullcline,
+        'z_x_nullcline': z_x_nullcline,
+        'separatrix_branches': separatrix_branches,
+    }
+
+
+def _draw_nmda_normalized_diffusion_phase_plane(
+        axis, result, *, show_legend=True):
+    """Draw one normalized NMDA diffusion phase plane in ``(X,z)``."""
+    axis.quiver(
+        result['x_grid'], result['z_grid'], result['arrow_d_x'],
+        result['arrow_d_z'], color='#9aabb8', angles='uv',
+        scale_units='width', scale=50.0, pivot='mid', width=.0024,
+        headwidth=3.5, headlength=4,
+    )
+    axis.axhline(0.0, color='#657786', lw=1.0, label=r'$dz/dT=0$')
+    axis.plot(
+        result['nullcline_x'], result['z_x_nullcline'],
+        '--', color='#7851a9', lw=1.8,
+        label=r'$dX/dT=0:\ z=-H(X)$',
+    )
+    for branch_index, branch in enumerate(result['separatrix_branches']):
+        axis.plot(
+            branch[:, 0], branch[:, 1], '-', color='#e07a1f', lw=2.8,
+            zorder=5, label='Separatrix' if branch_index == 0 else None,
+        )
+    for index, (point, color) in enumerate(zip(
+            result['fixed_points'], ['#007b6c', '#bc4936', '#007b6c'])):
+        axis.scatter(
+            *point, s=48, zorder=6,
+            **_fixed_point_marker_style(index, color),
+        )
+    axis.set(
+        xlim=result['x_limits'], ylim=result['z_limits'],
+        xlabel=r'Normalized coordinate $X$',
+        ylabel=r'NMDA fluctuation $z$',
+    )
+    voltage_axis = axis.secondary_xaxis(
+        'top', functions=(result['x_to_voltage'], result['voltage_to_x']),
+    )
+    voltage_axis.set_xlabel(r'Equivalent membrane voltage $V$ (mV)', fontsize=9)
+    voltage_axis.tick_params(labelsize=8)
+    axis.spines[['top', 'right']].set_visible(False)
+    if show_legend:
+        axis.legend(loc='lower left', framealpha=.95, fontsize=9)
+
+
+def create_nmda_normalized_diffusion_phase_portraits(
+        r_e_values=(17.0 * Hz, 18.0 * Hz, 19.0 * Hz, 20.0 * Hz),
+        tau_d=70.0 * ms,
+        output_path='nmda_normalized_diffusion_phase_portraits.png', *,
+        show_plot=True, voltage_limits=(-75.0, -1.0), x_limits=None,
+        z_limits=(-7.5, 7.5), **parameters):
+    """Compare four input rates in normalized NMDA diffusion coordinates."""
+    if len(r_e_values) != 4:
+        raise ValueError('r_e_values must contain exactly four values')
+    figure, axes_grid = plt.subplots(
+        2, 2, figsize=(13.0, 10.0), sharex=False, sharey=True,
+    )
+    figure.subplots_adjust(top=.80, hspace=.36, wspace=.12)
+    figure.suptitle(
+        'NMDA normalized diffusion approximation',
+        fontsize=20, fontweight='bold', y=.98,
+    )
+    axes = list(axes_grid.flat)
+    results = []
+    for index, (axis, r_e) in enumerate(zip(axes, r_e_values)):
+        result = compute_nmda_normalized_diffusion_phase_plane(
+            tau_d, r_e=r_e, voltage_limits=voltage_limits,
+            x_limits=x_limits, z_limits=z_limits, **parameters,
+        )
+        results.append(result)
+        _draw_nmda_normalized_diffusion_phase_plane(
+            axis, result, show_legend=index == 0,
+        )
+        axis.set_title(
+            rf'$r_e={result["r_e_hz"]:.2f}\,\mathrm{{Hz}}$, '
+            rf'$s_0={result["s_0"]:.2f}$, '
+            rf'$\widehat{{\tau}}={result["tau_hat"]:.2f}$, '
+            rf'$\widehat{{D}}={result["d_hat"]:.2f}$',
+            fontsize=11,
+        )
+
+    configuration = results[0]
+    figure.text(
+        .5, .925,
+        (
+            rf'$\tau_D={configuration["tau_d"]:.2f}\,\mathrm{{ms}}$, '
+            rf'$\tau_m={configuration["tau_m"]:.2f}\,\mathrm{{ms}}$, '
+            rf'$N={configuration["n_inputs"]:.2f}$, '
+            rf'$\alpha={configuration["alpha"] * 1000.0:.2f}\,\mathrm{{Hz}}$, '
+            rf'$w_x={configuration["w_x"]:.2f}$, '
+            rf'$\tau_r={configuration["tau_rise"]:.2f}\,\mathrm{{ms}}$' '\n'
+            rf'$g_L/C_m={configuration["leak_rate"]:.2f}\,\mathrm{{ms}}^{{-1}}$, '
+            rf'$\bar g/C_m={configuration["nmda_rate"]:.2f}\,\mathrm{{ms}}^{{-1}}$, '
+            rf'$E_L={L:.2f}\,\mathrm{{mV}}$, '
+            rf'$E_E={E:.2f}\,\mathrm{{mV}}$, '
+            rf'$A={A:.2f}$, $B={B:.2f}\,\mathrm{{mV}}^{{-1}}$'
+        ),
+        ha='center', va='top', fontsize=9,
+    )
+    output_path = Path(output_path)
+    figure.savefig(output_path, dpi=175, bbox_inches='tight')
+    if show_plot:
+        plt.show()
+    return results, figure, axes, output_path
 
 
 def create_phase_portrait_with_separatrix(
@@ -836,25 +1693,21 @@ def _draw_hanggi_phase_plane(axis, result, *, show_legend=True):
     """Draw one precomputed Hänggi phase plane in the module's house style."""
     axis.quiver(
         result['x_grid'], result['epsilon_grid'], result['arrow_dx'],
-        result['arrow_d_epsilon'], color='#9aabb8', angles='xy',
-        scale_units='xy', scale=3.5, pivot='mid', width=.0024,
+        result['arrow_d_epsilon'], color='#9aabb8', angles='uv',
+        scale_units='width', scale=50.0, pivot='mid', width=.0024,
         headwidth=3.5, headlength=4,
     )
     axis.axhline(
         0.0, color='#657786', lw=1.0, label=r'$\dot\epsilon=0$'
     )
-    visible = (
-        (result['epsilon_nullcline'] >= result['epsilon_limits'][0])
-        & (result['epsilon_nullcline'] <= result['epsilon_limits'][1])
-    )
     axis.plot(
-        result['x_nullcline'][visible], result['epsilon_nullcline'][visible],
+        result['x_nullcline'], result['epsilon_nullcline'],
         '--', color='#7851a9', lw=1.8,
         label=r'$\dot x=0:\ \epsilon_T=x^3-x$',
     )
     for branch_index, branch in enumerate(result['separatrix_branches']):
         axis.plot(
-            branch[:, 0], branch[:, 1], ':', color='#e07a1f', lw=2.8,
+            branch[:, 0], branch[:, 1], '-', color='#e07a1f', lw=2.8,
             zorder=5, label='Separatrix' if branch_index == 0 else None,
         )
     for index, (point, color) in enumerate(zip(
@@ -1045,13 +1898,259 @@ class PhasePlaneYVRunnables(unittest.TestCase):
 
     def test_create_hanggi_phase_portraits(self):
         result, figure, axes, output_path = create_hanggi_phase_portraits(
-            tau_values=(0.2, 1.0, 10.0, 30.0), show_plot=True
+            tau_values=(0.2, 1.0, 10.0, 100.0), show_plot=True
         )
         self.assertTrue(output_path.is_file())
         self.assertGreater(output_path.stat().st_size, 0)
         self.assertEqual(4, len(result))
         self.assertEqual(4, len(axes))
         plt.close(figure)
+
+    def test_compute_nmda_diffusion_phase_plane(self):
+        result = compute_nmda_diffusion_phase_plane(tau_d=50.0 * ms)
+        np.testing.assert_allclose(
+            result['d_voltage'],
+            result['f'](result['voltage_grid'])
+            + result['g'](result['voltage_grid']) * result['z_grid'],
+        )
+        np.testing.assert_allclose(result['d_z'], -result['z_grid'] / 50.0)
+        np.testing.assert_allclose(
+            result['z_voltage_nullcline'],
+            -result['f'](result['nullcline_voltage'])
+            / result['g'](result['nullcline_voltage']),
+        )
+        self.assertAlmostEqual(
+            result['s_0'], result['c_x'] * result['n_inputs']
+            * result['r_e_per_ms'] * result['tau_d'],
+        )
+        self.assertAlmostEqual(
+            result['d_s'], result['n_inputs']
+            * result['r_e_per_ms'] * result['c_x'] ** 2
+            * result['tau_d'] ** 2 / 2.0,
+        )
+        self.assertAlmostEqual(
+            result['c_x'],
+            result['alpha'] * result['w_x'] * result['tau_rise'],
+        )
+        np.testing.assert_allclose(
+            result['f'](result['fixed_points'][:, 0]), 0.0, atol=1e-9
+        )
+        np.testing.assert_allclose(result['fixed_points'][:, 1], 0.0)
+        self.assertEqual(3, len(result['fixed_points']))
+        self.assertEqual(2, len(result['separatrix_branches']))
+        self.assertLess(result['stable_eigenvalue'], 0.0)
+
+    def test_create_nmda_diffusion_phase_portraits(self):
+        tau_rise = 2.04109144 * ms
+        alpha = 0.46920177 * kHz
+        w_x = 1.0
+        r_e = 19.0 * Hz
+        n_inputs = 10
+        results, figure, axes, output_path = (
+            create_nmda_diffusion_phase_portraits(
+                tau_d_values=(
+                    20.0 * ms, 70.0 * ms, 100.0 * ms, 200.0 * ms
+                ),
+                tau_rise=tau_rise, alpha=alpha, w_x=w_x,
+                r_e=r_e, n_inputs=n_inputs, z_limits=(-5.0, 5.0),
+                show_plot=True,
+            )
+        )
+        self.assertTrue(output_path.is_file())
+        self.assertGreater(output_path.stat().st_size, 0)
+        self.assertEqual(4, len(results))
+        self.assertEqual(4, len(axes))
+        self.assertEqual(r_e, results[0]['r_e'])
+        self.assertEqual(tau_rise, results[0]['tau_rise_quantity'])
+        self.assertEqual(alpha, results[0]['alpha_quantity'])
+        subtitle = figure.texts[-1].get_text()
+        for result, axis in zip(results, axes):
+            self.assertEqual(r'Membrane voltage $V$ (mV)', axis.get_xlabel())
+            self.assertEqual(r'NMDA fluctuation $z$', axis.get_ylabel())
+            self.assertIn(rf'{result["s_0"]:.2f}', axis.get_title())
+            self.assertIn(rf'{result["d_s"]:.2f}', axis.get_title())
+            markers = [
+                artist for artist in axis.collections
+                if isinstance(artist, PathCollection)
+            ]
+            self.assertEqual(len(result['fixed_points']), len(markers))
+            if len(markers) == 3:
+                self.assertEqual(0, markers[1].get_facecolors().size)
+                self.assertEqual(2, len(result['separatrix_branches']))
+        plt.close(figure)
+
+    def test_create_nmda_diffusion_phase_portraits_around_bifurcation(self):
+        tau_rise = 2.04109144 * ms
+        alpha = 0.46920177 * kHz
+        w_x = 1.0
+        r_e = 19.0 * Hz
+        n_inputs = 10
+        results, figure, axes, output_path = (
+            create_nmda_diffusion_phase_portraits(
+                tau_d_values=(
+                    68.0 * ms, 69.0 * ms, 70.0 * ms, 71.0 * ms
+                ),
+                tau_rise=tau_rise, alpha=alpha, w_x=w_x,
+                r_e=r_e, n_inputs=n_inputs, z_limits=(-5.0, 5.0),
+                show_plot=True,
+            )
+        )
+        self.assertTrue(output_path.is_file())
+        self.assertGreater(output_path.stat().st_size, 0)
+        self.assertEqual(4, len(results))
+        self.assertEqual(4, len(axes))
+        self.assertEqual(r_e, results[0]['r_e'])
+        self.assertEqual(tau_rise, results[0]['tau_rise_quantity'])
+        self.assertEqual(alpha, results[0]['alpha_quantity'])
+        subtitle = figure.texts[-1].get_text()
+        for result, axis in zip(results, axes):
+            self.assertEqual(r'Membrane voltage $V$ (mV)', axis.get_xlabel())
+            self.assertEqual(r'NMDA fluctuation $z$', axis.get_ylabel())
+            self.assertIn(rf'{result["s_0"]:.2f}', axis.get_title())
+            self.assertIn(rf'{result["d_s"]:.2f}', axis.get_title())
+            markers = [
+                artist for artist in axis.collections
+                if isinstance(artist, PathCollection)
+            ]
+            self.assertEqual(len(result['fixed_points']), len(markers))
+            if len(markers) == 3:
+                self.assertEqual(0, markers[1].get_facecolors().size)
+                self.assertEqual(2, len(result['separatrix_branches']))
+        plt.close(figure)
+
+    def test_create_nmda_diffusion_phase_portraits_by_input_rate(self):
+
+        for tau_D in [50, 60, 70, 80, 90, 100]:
+            input_rates = (17*Hz, 18.0 * Hz, 19.0 * Hz, 20.0 * Hz)
+            results, figure, axes, output_path = (
+                create_nmda_diffusion_phase_portraits_by_input_rate(
+                    r_e_values=input_rates,
+                    tau_d=tau_D * ms,
+                    tau_rise=2.04109144 * ms,
+                    alpha=0.46920177 * kHz,
+                    w_x=1.0,
+                    n_inputs=10,
+                    voltage_limits=(-75.0, -1.0),
+                    z_limits=(-7.5, 7.5),
+                    show_plot=True,
+                )
+            )
+            self.assertTrue(output_path.is_file())
+            self.assertGreater(output_path.stat().st_size, 0)
+            self.assertEqual(4, len(results))
+            self.assertEqual(4, len(axes))
+            np.testing.assert_allclose(
+                [result['r_e_hz'] for result in results],
+                [float(rate / Hz) for rate in input_rates],
+            )
+            self.assertTrue(all(result['tau_d'] == tau_D for result in results))
+            bifurcation_index = [float(rate / Hz) for rate in input_rates].index(19.0)
+            for result, axis in zip(results, axes):
+                self.assertIn(
+                    rf'$r_e={result["r_e_hz"]:.2f}\,\mathrm{{Hz}}$',
+                    axis.get_title(),
+                )
+            self.assertIn(r'$\tau_D=', figure.texts[-1].get_text())
+            plt.close(figure)
+
+    def test_create_nmda_diffusion_additive_noise_phase_portraits(self):
+
+        for tau_D in [50, 60, 70, 80, 90, 100]:
+            input_rates = (17*Hz, 18.0 * Hz, 19.0 * Hz, 20.0 * Hz)
+            results, figure, axes, output_path = (
+                create_nmda_diffusion_additive_noise_phase_portraits(
+                    r_e_values=input_rates,
+                    tau_d=tau_D * ms,
+                    tau_rise=2.04109144 * ms,
+                    alpha=0.46920177 * kHz,
+                    w_x=1.0,
+                    n_inputs=10,
+                    voltage_limits=(-75.0, -1.0),
+                    z_limits=(-7.5, 7.5),
+                    output_path=(
+                        'nmda_diffusion_additive_noise_phase_portraits_'
+                        f'tau_d_{tau_D:.0f}_ms.png'
+                    ),
+                    show_plot=True,
+                )
+            )
+            self.assertTrue(output_path.is_file())
+            self.assertEqual(4, len(results))
+            self.assertEqual(4, len(axes))
+            for result, axis in zip(results, axes):
+                voltage = result['y_to_voltage'](result['y_grid'])
+                np.testing.assert_allclose(
+                    result['d_y'],
+                    result['f'](voltage) / result['g'](voltage)
+                    + result['z_grid'],
+                )
+                np.testing.assert_allclose(
+                    result['h_nullcline'],
+                    result['f'](result['nullcline_voltage'])
+                    / result['g'](result['nullcline_voltage']),
+                )
+                self.assertEqual(
+                    r'Additive-noise coordinate $y$ (ms)',
+                    axis.get_xlabel(),
+                )
+            plt.close(figure)
+
+    def test_create_nmda_normalized_diffusion_phase_portraits(self):
+
+        for tau_D in [50, 60, 70, 80, 90, 100]:
+            input_rates = (17 * Hz, 18.0 * Hz, 19.0 * Hz, 20.0 * Hz)
+            results, figure, axes, output_path = (
+                create_nmda_normalized_diffusion_phase_portraits(
+                    r_e_values=input_rates,
+                    tau_d=tau_D * ms,
+                    tau_rise=2.04109144 * ms,
+                    alpha=0.46920177 * kHz,
+                    w_x=1.0,
+                    n_inputs=10,
+                    voltage_limits=(-75.0, -1.0),
+                    z_limits=(-7.5, 7.5),
+                    output_path=(
+                        'nmda_normalized_diffusion_phase_portraits_'
+                        f'tau_d_{tau_D:.0f}_ms.png'
+                    ),
+                    show_plot=True,
+                )
+            )
+            self.assertTrue(output_path.is_file())
+            self.assertEqual(4, len(results))
+            self.assertEqual(4, len(axes))
+            for result, axis in zip(results, axes):
+                voltage = result['x_to_voltage'](result['x_grid'])
+                np.testing.assert_allclose(
+                    result['d_x'],
+                    result['f'](voltage) / result['g'](voltage)
+                    + result['z_grid'],
+                )
+                np.testing.assert_allclose(
+                    result['d_z'], -result['z_grid'] / result['tau_hat'],
+                )
+                self.assertAlmostEqual(
+                    0.0,
+                    float(result['voltage_to_x'](
+                        result['reference_voltage']
+                    )),
+                    places=10,
+                )
+                np.testing.assert_allclose(
+                    result['fixed_points'][:, 0],
+                    result['voltage_to_x'](
+                        result['voltage_fixed_points'][:, 0]
+                    ),
+                )
+                self.assertAlmostEqual(
+                    result['tau_d'] / result['tau_m'],
+                    result['tau_hat'],
+                )
+                self.assertAlmostEqual(
+                    result['d_s'] / result['tau_m'], result['d_hat'],
+                )
+                self.assertEqual(r'Normalized coordinate $X$', axis.get_xlabel())
+            plt.close(figure)
 
     def test_create_nmda_phase_portraits(self):
         results, figure, axes, output_path = create_nmda_phase_portraits(
@@ -1061,22 +2160,33 @@ class PhasePlaneYVRunnables(unittest.TestCase):
         self.assertGreater(output_path.stat().st_size, 0)
         self.assertEqual(4, len(results))
         self.assertEqual(4, len(axes))
-        for axis in axes:
+        for axis, result in zip(axes, results):
+            self.assertEqual(r'Membrane voltage $V$ (mV)', axis.get_xlabel())
             fixed_point_markers = [
                 artist for artist in axis.collections
                 if isinstance(artist, PathCollection)
             ]
-            self.assertEqual(3, len(fixed_point_markers))
+            self.assertEqual(len(result['roots_mV']), len(fixed_point_markers))
             self.assertGreater(fixed_point_markers[0].get_facecolors().size, 0)
-            self.assertEqual(0, fixed_point_markers[1].get_facecolors().size)
-            self.assertGreater(fixed_point_markers[2].get_facecolors().size, 0)
+            np.testing.assert_allclose(
+                [marker.get_offsets()[0, 0] for marker in fixed_point_markers],
+                result['roots_mV'],
+            )
+            if len(fixed_point_markers) == 3:
+                self.assertEqual(0, fixed_point_markers[1].get_facecolors().size)
+                self.assertGreater(
+                    fixed_point_markers[2].get_facecolors().size, 0
+                )
         np.testing.assert_allclose(
             [result['tau_d'] for result in results],
-            [0.2, 1.0, 10.0, 30.0],
+            [20.0, 70.0, 100.0, 200.0],
         )
         for result in results:
             separatrix = result['separatrix']
-            self.assertEqual(2, len(separatrix['branches']))
+            expected_branches = 2 if len(result['roots_mV']) == 3 else 0
+            self.assertEqual(expected_branches, len(separatrix['branches']))
+            if expected_branches == 0:
+                continue
             self.assertLess(separatrix['stable_eigenvalue'], 0.0)
             for branch in separatrix['branches']:
                 self.assertGreater(len(branch), 20)
@@ -1097,7 +2207,8 @@ class PhasePlaneYVRunnables(unittest.TestCase):
         self.assertGreater(output_path.stat().st_size, 0)
         self.assertEqual(4, len(results))
         self.assertEqual(4, len(axes))
-        for result in results:
+        for axis, result in zip(axes, results):
+            self.assertEqual(r'Normalized coordinate $y$', axis.get_xlabel())
             voltage = result['voltage_mV']
             expected_h = result['rho'] - (
                 (voltage - L) * (1.0 + A * np.exp(-B * voltage))
@@ -1118,10 +2229,24 @@ class PhasePlaneYVRunnables(unittest.TestCase):
             #tau_d_values=(30, 33, 36, 40),
             tau_d_values=(300, 330, 360, 400),
             output_path='nmda_phase_portraits_bifurcation_wide_velocity.png',
+            reference_tau_d=350.0,
             velocity_limits=(-20.0, 20.0),
             show_plot=True,
         )
+        self.assertEqual([1, 3, 3, 1], [len(r['roots_mV']) for r in results])
         plt.close(figure)
+
+    def test_fixed_input_rate_tau_d_moves_fixed_points(self):
+        low = compute_phase_plane_coordinates(
+            tau_d=330.0, reference_tau_d=350.0,
+        )
+        high = compute_phase_plane_coordinates(
+            tau_d=360.0, reference_tau_d=350.0,
+        )
+        self.assertGreater(high['rho'], low['rho'])
+        self.assertGreater(high['roots_mV'][0], low['roots_mV'][0])
+        self.assertLess(high['roots_mV'][1], low['roots_mV'][1])
+        self.assertGreater(high['roots_mV'][2], low['roots_mV'][2])
 
 
 if __name__ == '__main__':

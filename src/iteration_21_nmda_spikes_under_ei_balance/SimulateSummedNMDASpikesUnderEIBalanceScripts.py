@@ -524,6 +524,214 @@ def plot_summed_nmda_three_neuron_diagnostics(
     return output_path, shot_noise
 
 
+def plot_stationary_voltage_and_s_distributions(
+    result,
+    output_path,
+    *,
+    include_s_distribution=True,
+    chosen_model_indices=(0, 1, 2),
+    rate_hz=None,
+    voltage_density_overlay=None,
+    voltage_density_color="tab:red",
+    voltage_color="tab:green",
+    s_color="tab:red",
+    experiment=None,
+    show_plots=False,
+):
+    """Plot voltage and rescaled gamma traces, distributions, and fits."""
+    trace_colors = ("tab:purple", "tab:brown", "tab:pink")
+    distributions = [
+        (np.asarray(result["voltage_mV"]), "V [mV]", voltage_color, 2)
+    ]
+    if include_s_distribution:
+        if "gamma_nmda" in result:
+            gamma_nmda = np.asarray(result["gamma_nmda"])
+        elif experiment is not None:
+            gamma_nmda = (
+                float(experiment.g_nmda_max / nS)
+                / (int(experiment.n_nmda) * float(experiment.g_L / nS))
+                * np.asarray(result["s_nmda"])
+            )
+        else:
+            raise KeyError(
+                "result must contain gamma_nmda when no experiment is supplied"
+            )
+        distributions.append(
+            (gamma_nmda, r"$\gamma$", s_color, 1)
+        )
+    number_of_models = distributions[0][0].shape[0]
+    if any(index < 0 or index >= number_of_models for index in chosen_model_indices):
+        raise IndexError("chosen_model_indices must refer to simulated compartments")
+
+    figure, axes = plt.subplots(
+        len(distributions), 3,
+        figsize=(14.0, 4.2 * len(distributions)),
+        squeeze=False,
+        gridspec_kw={"width_ratios": [2, 1, 1]},
+    )
+    time_ms = np.asarray(result["time_ms"])
+    for row, (values, label, color, component_count) in enumerate(distributions):
+        trace_axis, distribution_axis, fit_axis = axes[row]
+        for trace_index, model_index in enumerate(chosen_model_indices):
+            trace_axis.plot(
+                time_ms,
+                values[model_index],
+                color=trace_colors[trace_index % len(trace_colors)],
+                label=f"compartment {model_index}",
+            )
+        trace_axis.set_xlabel("time [ms]")
+        trace_axis.set_ylabel(label)
+        trace_axis.legend(loc="best", fontsize=8)
+
+        flattened = values.ravel()
+        distribution_axis.hist(
+            flattened, bins=75, density=True, orientation="horizontal",
+            color=color, alpha=0.7,
+        )
+        distribution_axis.set_xlabel("probability density")
+        distribution_axis.set_ylabel(label)
+        if row == 0 and voltage_density_overlay is not None:
+            theory_voltage_mV, theory_density_per_mV = voltage_density_overlay
+            distribution_axis.plot(
+                np.asarray(theory_density_per_mV),
+                np.asarray(theory_voltage_mV),
+                color=voltage_density_color,
+                linewidth=2.2,
+                label="Frozen-Noise approximation",
+            )
+            distribution_axis.legend(loc="best", fontsize=8)
+
+        fit_axis.hist(
+            flattened, bins=75, density=True, orientation="horizontal",
+            color="0.88",
+        )
+        fit = _fit_gaussian_mixture(flattened, component_count)
+        for component in fit["component_density"].T:
+            fit_axis.plot(component, fit["grid"], ":", color=color)
+        fit_axis.plot(
+            fit["mixture_density"], fit["grid"], color=color, linewidth=2
+        )
+        if row == 1 and experiment is not None:
+            from iteration_21_nmda_spikes_under_ei_balance.NMDABifurcationParameters import (
+                NMDABifurcationParameters,
+            )
+
+            s_bifurcations = (
+                NMDABifurcationParameters.compute_bifurcation_parameters(
+                    experiment
+                )
+            )
+            gamma_per_s = (
+                float(experiment.g_nmda_max / nS)
+                / (int(experiment.n_nmda) * float(experiment.g_L / nS))
+            )
+            gamma_bifurcations = tuple(
+                gamma_per_s * value for value in s_bifurcations
+            )
+            gamma_bifurcation_1, gamma_bifurcation_2 = gamma_bifurcations
+            gamma_upper = max(
+                float(np.max(flattened)),
+                float(np.max(fit["grid"])),
+                gamma_bifurcation_2,
+            )
+            for bifurcation_axis in (distribution_axis, fit_axis):
+                bifurcation_axis.axhspan(
+                    0.0,
+                    gamma_bifurcation_1,
+                    color="tab:blue",
+                    alpha=0.08,
+                    zorder=-1,
+                )
+                bifurcation_axis.axhspan(
+                    gamma_bifurcation_1,
+                    gamma_bifurcation_2,
+                    color="0.5",
+                    alpha=0.16,
+                    zorder=-1,
+                )
+                bifurcation_axis.axhspan(
+                    gamma_bifurcation_2,
+                    gamma_upper,
+                    color="tab:orange",
+                    alpha=0.08,
+                    zorder=-1,
+                )
+            for bifurcation_index, gamma_bifurcation in enumerate(
+                gamma_bifurcations, start=1
+            ):
+                label = rf"$\gamma_{{\mathrm{{bif}},{bifurcation_index}}}={gamma_bifurcation:.2f}$"
+                for bifurcation_axis in (distribution_axis, fit_axis):
+                    bifurcation_axis.axhline(
+                        gamma_bifurcation,
+                        color="black",
+                        linestyle="--" if bifurcation_index == 1 else ":",
+                        linewidth=1.8,
+                        label=label,
+                    )
+            distribution_axis.legend(loc="best", fontsize=8)
+            fit_axis.legend(loc="best", fontsize=8)
+        fit_axis.set_xlabel("Gaussian-fit density")
+        fit_axis.set_ylabel(label)
+
+    axes[0, 0].set_title("Three example traces")
+    axes[0, 1].set_title("Stationary distribution")
+    axes[0, 2].set_title("Gaussian fit")
+
+    title = r"Stationary distribution of $\gamma$ and V under stochastic input"
+    if rate_hz is not None:
+        title += rf", $r_e={float(rate_hz):g}\,\mathrm{{Hz}}$"
+    figure.suptitle(title)
+    figure.tight_layout(rect=(0, 0, 1, 0.96))
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output_path, dpi=200, bbox_inches="tight")
+    if show_plots:
+        plt.show(block=False)
+    else:
+        plt.close(figure)
+    return output_path, figure, axes
+
+
+def generate_nmda_only_stationary_distribution(
+    rate_hz,
+    output_path,
+    *,
+    tau_decay_ms=50.0,
+    magnesium=0.8925,
+    include_s_distribution=True,
+    show_plots=False,
+):
+    """Generate one NMDA-only figure using independent NMDA input sources."""
+    from iteration_21_nmda_spikes_under_ei_balance.SimulateNMDASpikesUnderEIBalanceScripts import (
+        AmpaNmdaExperimentConfig as IndependentInputExperimentConfig,
+        simulate_ampa_nmda_single_compartment_ensemble,
+    )
+
+    experiment = IndependentInputExperimentConfig.from_fitted_apic20(
+        r_e=float(rate_hz) * Hz
+    ).with_property(
+        w_ampa=0 * nS,
+        tau_nmda_decay=float(tau_decay_ms) * ms,
+        magnesium=float(magnesium),
+    )
+    result = simulate_ampa_nmda_single_compartment_ensemble(experiment)
+    saved_path, figure, axes = plot_stationary_voltage_and_s_distributions(
+        result,
+        output_path,
+        include_s_distribution=include_s_distribution,
+        rate_hz=float(rate_hz),
+        experiment=experiment,
+        show_plots=show_plots,
+    )
+    return {
+        "experiment": experiment,
+        "result": result,
+        "output_path": saved_path,
+        "figure": figure,
+        "axes": axes,
+    }
+
+
 def simulate_ampa_nmda_single_compartment_ensemble_with_summed_nmda_input(
     experiment,
 ):
@@ -657,6 +865,12 @@ def simulate_ampa_nmda_single_compartment_ensemble_with_summed_nmda_input(
     sample_mask = state.t >= experiment.burn_in
     voltage_mV = np.asarray(state.V[:, sample_mask] / mV)
     g_ampa_nS = np.asarray(state.g_e[:, sample_mask] / nS)
+    s_nmda = np.asarray(state.s_NMDA[:, sample_mask])
+    gamma_nmda = (
+        float(experiment.g_nmda_max / nS)
+        / (n_nmda * float(experiment.g_L / nS))
+        * s_nmda
+    )
     result = {
         "model_equations": model_equations,
         "trace_model_equations": (
@@ -678,7 +892,8 @@ def simulate_ampa_nmda_single_compartment_ensemble_with_summed_nmda_input(
         "g_ampa_only_nS": np.asarray(state.g_e_ampa_only[:, sample_mask] / nS),
         "g_ampa_shared_nS": np.asarray(state.g_e_shared[:, sample_mask] / nS),
         "effective_g_nmda_nS": np.asarray(state.g_NMDA[:, sample_mask] / nS),
-        "s_nmda": np.asarray(state.s_NMDA[:, sample_mask]),
+        "s_nmda": s_nmda,
+        "gamma_nmda": gamma_nmda,
         "x_nmda": np.asarray(state.x_NMDA[:, sample_mask]),
         "sigma_mg": np.asarray(state.sigma_Mg[:, sample_mask]),
         "sigma_mg_inf": np.asarray(state.sigma_Mg_inf[:, sample_mask]),
@@ -1377,6 +1592,8 @@ def _run_one_summed_input_strength(
     plot_fixed_point_distributions,
     show_plots,
     animation_requests,
+    plot_stationary_distributions=False,
+    include_s_distribution=True,
 ):
     """Pickle-safe worker for one independent Brian2 strength simulation."""
     experiment = base_experiment.with_property(**{parameter_name: value})
@@ -1487,6 +1704,16 @@ def _run_one_summed_input_strength(
                 f"{_experiment_nmda_time_constants_title(experiment)}"
             ),
         )
+    if plot_stationary_distributions:
+        plot_stationary_voltage_and_s_distributions(
+            result,
+            Path(output_dir)
+            / f"summed_nmda_{parameter_name}_{display_value:g}_stationary_distributions.png",
+            include_s_distribution=include_s_distribution,
+            rate_hz=(display_value if parameter_name == "r_e" else None),
+            experiment=experiment,
+            show_plots=show_plots,
+        )
     if plot_fixed_point_distributions:
         fixed_point_result = compute_summed_per_unit_s0_and_fixed_points(
             result, experiment
@@ -1564,6 +1791,8 @@ def screen_summed_nmda_input_strengths(
     n_jobs=4,
     joblib_backend="loky",
     animation_requests=(),
+    plot_stationary_distributions=False,
+    include_s_distribution=True,
 ):
     """Run a strength scan and save a compact CSV and summary plot.
 
@@ -1604,6 +1833,8 @@ def screen_summed_nmda_input_strengths(
                 plot_fixed_point_distributions,
                 worker_show_plots,
                 requests_for(value),
+                plot_stationary_distributions,
+                include_s_distribution,
             )
             for value in values
         ]
@@ -1622,6 +1853,8 @@ def screen_summed_nmda_input_strengths(
                 plot_fixed_point_distributions,
                 worker_show_plots,
                 requests_for(value),
+                plot_stationary_distributions,
+                include_s_distribution,
             )
             for value in values
         )
@@ -1836,6 +2069,43 @@ class SimulateSummedNMDASpikesUnderEIBalanceScriptTestCases(unittest.TestCase):
                 / f"summed_nmda_r_e_{rate_hz:g}_compartment_distributions.png"
             )
             self.assertTrue(compartment_plot_path.exists(), compartment_plot_path)
+        return rows, csv_path, plot_path
+
+    # IMPORTANT SCRIPT
+    def test_screen_input_rates_nmda_only_stationary_distributions(
+        self,
+        show_plots=True,
+        include_s_distribution=True,
+    ):
+        """Show compact stationary V and optional s distributions by rate."""
+        rates = np.arange(25.0, 50.0) * Hz
+        experiment = AmpaNmdaExperimentConfig.from_fitted_apic20().with_property(
+            w_ampa=0 * nS
+        )
+        output_dir = (
+            SUMMED_OUTPUT_DIR / "nmda_only" / "stationary_distribution_rate_scan"
+        )
+        rows, csv_path, plot_path = screen_summed_nmda_input_strengths(
+            "r_e",
+            rates,
+            base_experiment=experiment,
+            output_dir=output_dir,
+            show_plots=show_plots,
+            n_jobs=1,
+            plot_stationary_distributions=True,
+            include_s_distribution=include_s_distribution,
+        )
+        self.assertEqual(len(rows), len(rates))
+        self.assertTrue(all(row["mean_g_ampa_nS"] == 0.0 for row in rows))
+        self.assertTrue(csv_path.exists())
+        self.assertTrue(plot_path.exists())
+        for rate in rates:
+            rate_hz = float(rate / Hz)
+            distribution_path = (
+                output_dir
+                / f"summed_nmda_r_e_{rate_hz:g}_stationary_distributions.png"
+            )
+            self.assertTrue(distribution_path.exists(), distribution_path)
         return rows, csv_path, plot_path
 
     def test_screen_ampa_weights(self):

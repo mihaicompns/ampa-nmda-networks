@@ -21,7 +21,7 @@ from iteration_21_nmda_spikes_under_ei_balance.SimulateSummedNMDASpikesUnderEIBa
     compute_theoretical_s0,
     simulate_ampa_nmda_single_compartment_ensemble_with_summed_nmda_input,
 )
-from iteration_24_compartment_by_noise_process.PlotPiecewiseClosedFormVoltageDensity import (
+from iteration_24_compartment_by_noise_process.FrozenNoiseApproximationDensity import (
     compute_piecewise_voltage_density,
     gaussian_nmda_statistics,
 )
