@@ -5,6 +5,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from CompartmentCurveColors import gamma_bifurcation_style
 from scipy.optimize import brentq
 
 
@@ -33,6 +34,9 @@ class BifurcationPoint:
 
 DEFAULT_PARAMETERS = ModelParameters()
 OUTPUT_PATH = Path(__file__).resolve().parent / "gamma_bifurcation_diagram.png"
+LABEL_FONT_SIZE = 13
+TICK_FONT_SIZE = 12
+LEGEND_FONT_SIZE = 11
 
 
 def gamma_at_equilibrium(voltage_mV, parameters=DEFAULT_PARAMETERS):
@@ -168,27 +172,31 @@ def _plot_voltage_phase_line(axis, gamma, parameters):
             label=("stable" if is_stable else "unstable") + " equilibrium",
         )
 
+    equilibrium_label_offsets = {3: (15, 13)}
     for index, root in enumerate(roots, start=1):
-        horizontal_offset = -10 if index == 3 else 0
+        horizontal_offset, voltage_label_offset = equilibrium_label_offsets.get(
+            index, (0, 13)
+        )
+        fp_horizontal_offset = -10 if index == 3 else 0
         axis.annotate(
             rf"$\mathrm{{FP}}{index}$",
             xy=(root, 0.0),
-            xytext=(horizontal_offset, -15),
+            xytext=(fp_horizontal_offset, -15),
             textcoords="offset points",
             ha="center",
             va="top",
-            fontsize=11,
+            fontsize=LABEL_FONT_SIZE,
             fontweight="bold",
             zorder=5,
         )
         axis.annotate(
             rf"$V_{index}$",
             xy=(root, 0.0),
-            xytext=(horizontal_offset, 13),
+            xytext=(horizontal_offset, voltage_label_offset),
             textcoords="offset points",
             ha="center",
             va="bottom",
-            fontsize=11,
+            fontsize=LABEL_FONT_SIZE,
             zorder=5,
         )
 
@@ -216,7 +224,7 @@ def _plot_voltage_phase_line(axis, gamma, parameters):
             ha="center",
             va="bottom",
             color="black",
-            fontsize=11,
+            fontsize=LABEL_FONT_SIZE,
             annotation_clip=True,
         )
 
@@ -224,17 +232,23 @@ def _plot_voltage_phase_line(axis, gamma, parameters):
     for left, right in zip(boundaries[:-1], boundaries[1:]):
         midpoint = 0.5 * (left + right)
         direction = np.sign(voltage_drift(midpoint, gamma, p))
-        half_length = min(3.0, 0.18 * (right - left))
+        half_length = min(2.4, 0.14 * (right - left))
         axis.annotate(
             "", xy=(midpoint + direction * half_length, 0.0),
             xytext=(midpoint - direction * half_length, 0.0),
-            arrowprops=dict(arrowstyle="->", color="tab:purple", lw=1.8),
+            arrowprops=dict(
+                arrowstyle="->,head_length=0.4,head_width=0.4",
+                color="0.45",
+                lw=2.2,
+            ),
             zorder=3,
         )
 
     handles, labels = axis.get_legend_handles_labels()
     unique = dict(zip(labels, handles))
-    axis.legend(unique.values(), unique.keys(), loc="best")
+    axis.legend(
+        unique.values(), unique.keys(), loc="best", fontsize=LEGEND_FONT_SIZE
+    )
     axis.set_xlabel(r"membrane voltage $V$ [mV]")
     axis.set_ylabel(r"voltage change $\dot V$ [mV/ms]")
     axis.set_title(rf"1D phase line at $\gamma={gamma:.3f}$")
@@ -249,18 +263,14 @@ def _plot_bifurcation_phase_lines(axis, bifurcation_points, parameters):
     phase_voltage_max = p.E_E_mV - 10.0
     voltage = np.linspace(p.E_L_mV, phase_voltage_max, 2000)
     axis.axhline(0.0, color="0.35", lw=1.0)
-    line_styles = ("--", ":")
-    for index, (point, line_style) in enumerate(
-        zip(bifurcation_points, line_styles), start=1
-    ):
+    for index, point in enumerate(bifurcation_points, start=1):
         drift = voltage_drift(voltage, point.gamma, p)
         axis.plot(
             voltage,
             drift,
-            color="black",
+            **gamma_bifurcation_style(index),
             lw=2.2,
-            ls=line_style,
-            label=rf"$\gamma_{{\mathrm{{bif}},{index}}}={point.gamma:.4f}$",
+            label=rf"$\gamma_{{\mathrm{{bif}},{index}}}={point.gamma:.2f}$",
         )
         # A saddle node is stable from its outer side and unstable from its
         # inward side.  Fill the outward-facing semicircle and leave the
@@ -289,6 +299,7 @@ def _plot_bifurcation_phase_lines(axis, bifurcation_points, parameters):
             textcoords="offset points",
             ha="center",
             color="black",
+            fontsize=LABEL_FONT_SIZE,
         )
 
         # At either saddle node, one stable equilibrium remains separate from
@@ -304,7 +315,7 @@ def _plot_bifurcation_phase_lines(axis, bifurcation_points, parameters):
             )
         simple_index = int(simple_candidates[0])
         simple_voltage = float(roots[simple_index])
-        simple_label_index = 1 if index == 1 else 3
+        simple_label_index = {1: 1, 2: 3}[index]
         axis.scatter(
             simple_voltage,
             0.0,
@@ -317,17 +328,18 @@ def _plot_bifurcation_phase_lines(axis, bifurcation_points, parameters):
         axis.annotate(
             rf"$V_{simple_label_index}$",
             (simple_voltage, 0.0),
-            xytext=(0, 10 if index == 1 else -18),
+            xytext=(15, 13) if simple_label_index == 3 else (0, 10),
             textcoords="offset points",
             ha="center",
             color="black",
+            fontsize=LABEL_FONT_SIZE,
         )
     axis.set_xlabel(r"membrane voltage $V$ [mV]")
     axis.set_ylabel(r"voltage change $\dot V$ [mV/ms]")
     axis.set_title("NMDA nullcline at the two bifurcations")
     axis.set_xlim(p.E_L_mV, phase_voltage_max)
     axis.set_ylim(-2.0, 2.0)
-    axis.legend(loc="best")
+    axis.legend(loc="best", fontsize=LEGEND_FONT_SIZE)
 
 
 def gaussian_s_statistics(parameters=DEFAULT_PARAMETERS):
@@ -402,16 +414,15 @@ def _plot_gamma_distribution_regimes(axis, bifurcation_points, parameters):
     ):
         axis.axvline(
             value,
-            color="black",
+            **gamma_bifurcation_style(index),
             lw=1.8,
-            ls="--" if index == 1 else ":",
             label=rf"$\gamma_{{\mathrm{{bif}},{index}}}={value:.2f}$",
         )
     axis.set_ylim(bottom=0.0)
     axis.set_xlabel(r"dimensionless NMDA activation $\gamma$")
     axis.set_ylabel("probability density")
     axis.set_title(r"Analytical Normal $\gamma$ distribution and equilibrium regimes")
-    axis.legend(loc="upper right", fontsize=8)
+    axis.legend(loc="upper right", fontsize=LEGEND_FONT_SIZE)
 
 
 def plot_gamma_bifurcation(
@@ -440,6 +451,8 @@ def plot_gamma_bifurcation(
     axis = axes[0, 1]
     bifurcation_phase_axis = axes[1, 0]
     s_distribution_axis = axes[1, 1]
+    bifurcation_phase_axis.sharex(phase_axis)
+    bifurcation_phase_axis.sharey(phase_axis)
     axis.axvspan(0.0, bifurcation_1.gamma, color="tab:blue", alpha=0.08,
                  label="monostable Down region")
     axis.axvspan(bifurcation_1.gamma, bifurcation_2.gamma,
@@ -449,7 +462,7 @@ def plot_gamma_bifurcation(
     axis.plot(gamma[low_branch], voltage[low_branch], color="tab:blue", lw=2.5,
               label="stable Down equilibrium")
     axis.plot(gamma[middle_branch], voltage[middle_branch], color="black", lw=2.2,
-              ls="--", label="unstable equilibrium")
+              ls="-.", label="unstable equilibrium")
     axis.plot(gamma[high_branch], voltage[high_branch], color="tab:orange", lw=2.5,
               label="stable Up equilibrium")
     for index, point in enumerate((bifurcation_1, bifurcation_2), start=1):
@@ -458,12 +471,13 @@ def plot_gamma_bifurcation(
         offset = (8, 10) if index == 1 else (8, -30)
         voltage_bifurcation_index = 3 - index
         axis.annotate(
-            rf"$\gamma_{{\mathrm{{bif}},{index}}}={point.gamma:.4f}$"
+            rf"$\gamma_{{\mathrm{{bif}},{index}}}={point.gamma:.2f}$"
             + "\n"
             + rf"$V_{{\mathrm{{bif}},{voltage_bifurcation_index}}}={point.voltage_mV:.2f}\,\mathrm{{mV}}$",
             (point.gamma, point.voltage_mV),
             xytext=offset,
             textcoords="offset points",
+            fontsize=LABEL_FONT_SIZE,
         )
 
     axis.set_xlim(0.0, 10.5)
@@ -471,7 +485,7 @@ def plot_gamma_bifurcation(
     axis.set_xlabel(r"dimensionless NMDA activation $\gamma$")
     axis.set_ylabel(r"equilibrium voltage $V$ [mV]")
     axis.set_title("NMDA equilibrium bifurcation diagram")
-    axis.legend(loc="lower right")
+    axis.legend(loc="lower right", fontsize=LEGEND_FONT_SIZE)
     _plot_voltage_phase_line(phase_axis, phase_gamma, p)
     _plot_bifurcation_phase_lines(
         bifurcation_phase_axis,
@@ -484,6 +498,10 @@ def plot_gamma_bifurcation(
         (bifurcation_1, bifurcation_2),
         p,
     )
+    for plot_axis in axes.flat:
+        plot_axis.xaxis.label.set_size(LABEL_FONT_SIZE)
+        plot_axis.yaxis.label.set_size(LABEL_FONT_SIZE)
+        plot_axis.tick_params(axis="both", labelsize=TICK_FONT_SIZE)
     axis.set_xlim(0.0, 10.5)
     figure.tight_layout()
 
