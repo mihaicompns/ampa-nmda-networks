@@ -243,6 +243,8 @@ def pair_effective_gamma_excursions(
     excursions,
     voltage_events,
     *,
+    voltage_states=None,
+    time_ms=None,
     maximum_response_delay_ms=MAXIMUM_RESPONSE_DELAY_MS,
     post_excursion_response_ms=POST_EXCURSION_RESPONSE_MS,
 ):
@@ -251,11 +253,24 @@ def pair_effective_gamma_excursions(
     A voltage transition must have the same direction and compartment, occur no
     earlier than entry into the monostable region, no later than 100 ms after
     entry, and no later than 20 ms after the final monostable sample.  Each
-    voltage event is consumed at most once.  Accepted events are numbered in
+    voltage event is consumed at most once.  When ``voltage_states`` and
+    ``time_ms`` are supplied, the requested state must still be present at the
+    end of the post-excursion response window.  A merely transient crossing of
+    the moving separatrix is then eliminated rather than counted as an
+    effective gamma-induced switch.  Accepted events are numbered in
     chronological order independently for each compartment.
     """
     if maximum_response_delay_ms < 0 or post_excursion_response_ms < 0:
         raise ValueError("response windows must be non-negative")
+    if (voltage_states is None) != (time_ms is None):
+        raise ValueError("voltage_states and time_ms must be supplied together")
+    if voltage_states is not None:
+        voltage_states = np.asarray(voltage_states, dtype=np.int8)
+        if voltage_states.ndim == 1:
+            voltage_states = voltage_states[None, :]
+        time_ms = np.asarray(time_ms, dtype=float)
+        if voltage_states.ndim != 2 or voltage_states.shape[1] != time_ms.size:
+            raise ValueError("voltage_states and time_ms must have matching dimensions")
     events_by_compartment = {}
     for event in voltage_events:
         events_by_compartment.setdefault(event["compartment_index"], []).append(event)
@@ -288,6 +303,25 @@ def pair_effective_gamma_excursions(
             eliminated.append(record)
             continue
         used_event_ids.add(id(response))
+        if voltage_states is not None:
+            validation_time_ms = excursion["stop_time_ms"] + post_excursion_response_ms
+            validation_index = min(
+                int(np.searchsorted(time_ms, validation_time_ms, side="left")),
+                time_ms.size - 1,
+            )
+            target_state = 1 if excursion["direction"] == "down_to_up" else -1
+            compartment = excursion["compartment_index"]
+            record.update({
+                "voltage_time_ms": response["time_ms"],
+                "lag_ms": response["time_ms"] - excursion["start_time_ms"],
+                "validation_time_ms": float(time_ms[validation_index]),
+            })
+            if voltage_states[compartment, validation_index] != target_state:
+                record["elimination_reason"] = (
+                    "voltage crossing did not persist through the post-excursion window"
+                )
+                eliminated.append(record)
+                continue
         record.update({
             "voltage_time_ms": response["time_ms"],
             "lag_ms": response["time_ms"] - excursion["start_time_ms"],
@@ -308,7 +342,10 @@ def detect_ordered_transitions(result, analysis, experiment):
     regions = classify_gamma_regions(display["values"], *display["thresholds"])
     excursions = monostable_excursions(regions, result["time_ms"])
     accepted, eliminated = pair_effective_gamma_excursions(
-        excursions, analysis["voltage_events"]
+        excursions,
+        analysis["voltage_events"],
+        voltage_states=analysis["voltage_states"],
+        time_ms=result["time_ms"],
     )
     return {
         "gamma": display["values"],
@@ -565,7 +602,9 @@ def plot_ordered_transition_diagnostics(
         axes[1].set_xlabel("time [ms]")
         axes[1].set_xlim(*time_window_ms)
         axes[0].set_title("Voltage transitions (numbers match accepted gamma excursions)")
-        gamma_title = "Gamma regions: E marks a monostable excursion without a voltage response"
+        gamma_title = (
+            "Gamma regions: E marks a monostable excursion without a lasting voltage response"
+        )
         if gamma_tau is not None:
             gamma_title += rf"; empirical $\tau_\gamma={gamma_tau['tau_ms']:.1f}$ ms"
         axes[1].set_title(gamma_title)
