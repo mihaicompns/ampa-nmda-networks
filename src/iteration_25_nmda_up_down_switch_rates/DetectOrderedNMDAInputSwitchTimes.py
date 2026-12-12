@@ -17,10 +17,12 @@ import numpy as np
 from CompartmentCurveColors import (
     CURVE_GAMMA,
     CURVE_VOLTAGE,
+    bistability_region_style,
     compartment_curve_color,
     gamma_bifurcation_style,
 )
 from brian2 import Hz, kHz, ms, mV, nF, nS
+from scipy.integrate import solve_ivp
 from scipy.optimize import curve_fit
 
 from iteration_20_nonlin_dynamics_NMDA.SimulateFittedApic20NullclineScripts import (
@@ -339,6 +341,9 @@ def pair_effective_gamma_excursions(
 def detect_ordered_transitions(result, analysis, experiment):
     """Build gamma regions, accepted pairs, and eliminated excursions."""
     display = _nmda_display_quantity(result, analysis, experiment, MODE_GAMMA)
+    bifurcation_points = NMDABifurcationParameters.compute_bifurcation_points(
+        experiment
+    )
     regions = classify_gamma_regions(display["values"], *display["thresholds"])
     excursions = monostable_excursions(regions, result["time_ms"])
     accepted, eliminated = pair_effective_gamma_excursions(
@@ -350,6 +355,9 @@ def detect_ordered_transitions(result, analysis, experiment):
     return {
         "gamma": display["values"],
         "gamma_bifurcations": display["thresholds"],
+        "voltage_bifurcations_mV": tuple(
+            sorted(point.voltage_mV for point in bifurcation_points)
+        ),
         "gamma_regions": regions,
         "excursions": excursions,
         "accepted_transitions": accepted,
@@ -379,8 +387,8 @@ def instantaneous_middle_fixed_point_envelope(
     """
     gamma = np.asarray(gamma, dtype=float)
     lower_gamma, upper_gamma = map(float, gamma_bifurcations)
-    if gamma.ndim != 1 or gamma.size == 0:
-        raise ValueError("gamma must be a non-empty 1-D trace")
+    if gamma.ndim not in (1, 2) or gamma.size == 0:
+        raise ValueError("gamma must be a non-empty 1-D trace or 2-D trace array")
     if not lower_gamma < upper_gamma:
         raise ValueError("gamma bifurcations must be strictly ordered")
     if lookup_size < 3:
@@ -528,9 +536,18 @@ def plot_ordered_transition_diagnostics(
         voltage = np.asarray(result["voltage_mV"])[compartment]
         gamma = ordering["gamma"][compartment]
         voltage_states = analysis["voltage_states"][compartment]
+        voltage_bifurcation_1, voltage_bifurcation_2 = ordering[
+            "voltage_bifurcations_mV"
+        ]
+        axes[0].axhspan(
+            voltage_bifurcation_1,
+            voltage_bifurcation_2,
+            **bistability_region_style(),
+            zorder=0,
+            label="bistable region",
+        )
         axes[0].plot(time_ms, np.where(voltage_states == -1, voltage, np.nan), ":", color=voltage_color, lw=1.5, label="V Down")
         axes[0].plot(time_ms, np.where(voltage_states == 1, voltage, np.nan), "-", color=voltage_color, lw=1.5, label="V Up")
-        axes[0].axhline(analysis["middle_fixed_point_mV"], color="black", ls="--", lw=1.5, label=r"$V_2(s_0)$")
         if middle_fixed_point_envelopes is not None and compartment in middle_fixed_point_envelopes:
             axes[0].plot(
                 time_ms,
@@ -541,6 +558,16 @@ def plot_ordered_transition_diagnostics(
                 zorder=4,
             )
         gamma_states = analysis["s_states"][compartment]
+        gamma_bifurcation_1, gamma_bifurcation_2 = ordering[
+            "gamma_bifurcations"
+        ]
+        axes[1].axhspan(
+            gamma_bifurcation_1,
+            gamma_bifurcation_2,
+            **bistability_region_style(),
+            zorder=0,
+            label="bistable region",
+        )
         axes[1].plot(
             time_ms,
             np.where(gamma_states == -1, gamma, np.nan),
@@ -674,15 +701,31 @@ def animate_compartment_instantaneous_separatrix(
     gamma_color = compartment_curve_color(compartment, CURVE_GAMMA)
     figure, axes = plt.subplots(3, 1, figsize=(18, 12))
     axes[0].sharex(axes[1])
+    voltage_bifurcation_1, voltage_bifurcation_2 = ordering[
+        "voltage_bifurcations_mV"
+    ]
+    axes[0].axhspan(
+        voltage_bifurcation_1,
+        voltage_bifurcation_2,
+        **bistability_region_style(),
+        zorder=0,
+        label="bistable region",
+    )
     v_down, = axes[0].plot([], [], ":", color=voltage_color, lw=1.5, label="V Down")
     v_up, = axes[0].plot([], [], "-", color=voltage_color, lw=1.5, label="V Up")
     green, = axes[0].plot([], [], color="tab:green", lw=1.8, label=r"instantaneous $V_2(\gamma(t))$")
-    axes[0].axhline(
-        analysis["middle_fixed_point_mV"], color="black", ls="--", lw=1.5,
-        label=r"$V_2(s_0)$",
-    )
     gamma_down, = axes[1].plot([], [], ":", color=gamma_color, lw=1.5, label=r"$\gamma$ Down")
     gamma_up, = axes[1].plot([], [], "-", color=gamma_color, lw=1.3, label=r"$\gamma$ Up")
+    gamma_bifurcation_1, gamma_bifurcation_2 = ordering[
+        "gamma_bifurcations"
+    ]
+    axes[1].axhspan(
+        gamma_bifurcation_1,
+        gamma_bifurcation_2,
+        **bistability_region_style(),
+        zorder=0,
+        label="bistable region",
+    )
     for number, threshold in enumerate(ordering["gamma_bifurcations"], start=1):
         axes[1].axhline(
             threshold,
@@ -702,6 +745,101 @@ def animate_compartment_instantaneous_separatrix(
     axes[1].set_xlabel("time [ms]")
     axes[0].set_title("Voltage state relative to the instantaneous green boundary")
     axes[1].set_title("Gamma time course")
+
+    # Transition ordering is computed before animation construction.  Create
+    # all artists once, then reveal them only when their event has occurred;
+    # this avoids rerunning the pairing algorithm in every animation frame.
+    accepted = [
+        item
+        for item in ordering["accepted_transitions"]
+        if item["compartment_index"] == compartment
+    ]
+    eliminated = [
+        item
+        for item in ordering["eliminated_excursions"]
+        if item["compartment_index"] == compartment
+    ]
+    transition_annotation_artists = []
+    gamma_span = max(float(np.ptp(gamma[candidates])), 1.0)
+    for item in eliminated:
+        x = 0.5 * (item["start_time_ms"] + item["stop_time_ms"])
+        midpoint_index = min(int(np.searchsorted(time_ms, x)), gamma.size - 1)
+        direction_sign = 1 if item["region"] == MONOSTABLE_UP else -1
+        marker = axes[1].text(
+            x,
+            gamma[midpoint_index] + direction_sign * 0.07 * gamma_span,
+            "E",
+            ha="center",
+            va="bottom" if direction_sign > 0 else "top",
+            color="crimson",
+            fontsize=10,
+            fontweight="bold",
+            clip_on=True,
+            visible=False,
+        )
+        span = axes[1].axvspan(
+            item["start_time_ms"],
+            item["stop_time_ms"],
+            color="crimson",
+            alpha=0.08,
+            visible=False,
+        )
+        transition_annotation_artists.append(
+            (float(item["stop_time_ms"]), (marker, span))
+        )
+    for item in accepted:
+        number = str(item["event_number"])
+        direction_sign = 1 if item["direction"] == "down_to_up" else -1
+        gamma_index = min(
+            int(np.searchsorted(time_ms, item["start_time_ms"])), gamma.size - 1
+        )
+        voltage_index = min(
+            int(np.searchsorted(time_ms, item["voltage_time_ms"])), voltage.size - 1
+        )
+        gamma_marker = axes[1].annotate(
+            number,
+            (item["start_time_ms"], gamma[gamma_index]),
+            xytext=(0, 12 * direction_sign),
+            textcoords="offset points",
+            ha="center",
+            color="black",
+            fontsize=11,
+            fontweight="bold",
+            clip_on=True,
+            visible=False,
+        )
+        gamma_event_line = axes[1].axvline(
+            item["start_time_ms"], color="0.55", ls=":", lw=0.8,
+            visible=False,
+        )
+        voltage_marker = axes[0].annotate(
+            number,
+            (item["voltage_time_ms"], voltage[voltage_index]),
+            xytext=(0, 12 * direction_sign),
+            textcoords="offset points",
+            ha="center",
+            color="black",
+            fontsize=11,
+            fontweight="bold",
+            clip_on=True,
+            visible=False,
+        )
+        voltage_event_line = axes[0].axvline(
+            item["voltage_time_ms"], color="0.55", ls=":", lw=0.8,
+            visible=False,
+        )
+        transition_annotation_artists.extend(
+            [
+                (
+                    float(item["start_time_ms"]),
+                    (gamma_marker, gamma_event_line),
+                ),
+                (
+                    float(item["voltage_time_ms"]),
+                    (voltage_marker, voltage_event_line),
+                ),
+            ]
+        )
 
     voltage_grid_mV = np.linspace(-90.0, 0.0, 600)
     magnesium_coefficient = float(experiment.magnesium) / 3.57
@@ -752,6 +890,12 @@ def animate_compartment_instantaneous_separatrix(
     current_voltage_line = axes[2].axvline(
         0, color=voltage_color, lw=1.5, label="current voltage"
     )
+    instantaneous_threshold_line = axes[2].axvline(
+        0,
+        color="tab:green",
+        lw=1.8,
+        label=r"instantaneous $V_2(\gamma(t))$",
+    )
     current_voltage_point, = axes[2].plot([], [], "o", color=voltage_color)
     stable_points, = axes[2].plot(
         [], [], "o", color="black", markerfacecolor="black", ls="None",
@@ -791,6 +935,10 @@ def animate_compartment_instantaneous_separatrix(
         instantaneous_nullcline.set_data(voltage_grid_mV, nullcline)
         current_voltage = float(voltage[stop])
         current_voltage_line.set_xdata([current_voltage, current_voltage])
+        current_threshold = float(envelope_mV[stop])
+        instantaneous_threshold_line.set_xdata(
+            [current_threshold, current_threshold]
+        )
         current_voltage_point.set_data(
             [current_voltage],
             [float(np.interp(current_voltage, voltage_grid_mV, nullcline))],
@@ -799,13 +947,19 @@ def animate_compartment_instantaneous_separatrix(
         stable, unstable = classify_intersection_stability(intersections)
         stable_points.set_data(stable, np.zeros_like(stable))
         unstable_points.set_data(unstable, np.zeros_like(unstable))
+        current_time_ms = float(time_ms[stop])
+        for reveal_time_ms, artists in transition_annotation_artists:
+            visible = current_time_ms >= reveal_time_ms
+            for artist in artists:
+                artist.set_visible(visible)
         title.set_text(
             f"Ordered transition detection, compartment {compartment}"
-            f"; t={time_ms[stop]:.1f} ms"
+            f"; t={current_time_ms:.1f} ms"
         )
         return (
             v_down, v_up, green, gamma_down, gamma_up,
             instantaneous_nullcline, current_voltage_line,
+            instantaneous_threshold_line,
             current_voltage_point, stable_points, unstable_points, title,
         )
 
@@ -978,6 +1132,497 @@ def simulate_and_plot_compartments_with_instantaneous_separatrix(
     }
 
 
+def compute_voltage_gamma_phase_plane(
+    experiment,
+    *,
+    voltage_limits_mV=(-75.0, -5.0),
+    gamma_limits=None,
+    grid_shape=(31, 23),
+    nullcline_points=1200,
+    saddle_offset=1e-6,
+):
+    r"""Compute the diffusion drift and the separatrix in ``(V, gamma)``.
+
+    The Brian2 simulation uses the original filtered Poisson input.  This
+    function only changes coordinates for the accompanying phase portrait:
+
+    ``gamma = g_NMDA,max s / (N g_L)``.
+
+    Its deterministic diffusion drift is
+
+    ``dV/dt = -(g_L/C_m)[V-E_L + gamma sigma_Mg(V)(V-E_E)]`` and
+    ``dgamma/dt = -(gamma-gamma_0)/tau_D``.
+
+    Here ``gamma_0`` is obtained by applying the same scaling to the analytic
+    stationary mean ``s_0`` of the filtered shot-noise process.  The stochastic
+    term determines the trajectory excursions but is omitted from the arrows,
+    as usual for a diffusion phase portrait.
+    """
+    voltage_limits_mV = tuple(map(float, voltage_limits_mV))
+    if voltage_limits_mV[0] >= voltage_limits_mV[1]:
+        raise ValueError("voltage_limits_mV must be strictly increasing")
+    if grid_shape[0] < 2 or grid_shape[1] < 2:
+        raise ValueError("both grid dimensions must be at least 2")
+
+    s_cumulants = filtered_nmda_shot_noise_cumulants(
+        float(experiment.n_nmda * experiment.r_e / Hz),
+        float(experiment.tau_nmda_rise / ms),
+        float(experiment.tau_nmda_decay / ms),
+        float(experiment.alpha_nmda / kHz),
+        float(experiment.w_nmda),
+    )
+    s0 = float(s_cumulants[0])
+    gamma_scale = (
+        float(experiment.g_nmda_max / nS)
+        / (int(experiment.n_nmda) * float(experiment.g_L / nS))
+    )
+    gamma0 = gamma_scale * s0
+    gamma_standard_deviation = gamma_scale * np.sqrt(float(s_cumulants[1]))
+    if gamma_limits is None:
+        gamma_limits = (
+            max(0.0, gamma0 - 4.0 * gamma_standard_deviation),
+            gamma0 + 4.0 * gamma_standard_deviation,
+        )
+    gamma_limits = tuple(map(float, gamma_limits))
+    if gamma_limits[0] >= gamma_limits[1]:
+        raise ValueError("gamma_limits must be strictly increasing")
+
+    leak_rate_per_ms = float(experiment.g_L / nS) / float(experiment.C_m / nF)
+    tau_d_ms = float(experiment.tau_nmda_decay / ms)
+    e_l_mV = float(experiment.E_L / mV)
+    e_e_mV = float(experiment.E_E / mV)
+    magnesium_coefficient = float(experiment.magnesium) / 3.57
+
+    def magnesium_block(voltage_mV):
+        voltage_mV = np.asarray(voltage_mV, dtype=float)
+        return 1.0 / (
+            1.0 + magnesium_coefficient * np.exp(-0.08 * voltage_mV)
+        )
+
+    def d_voltage(voltage_mV, gamma):
+        voltage_mV = np.asarray(voltage_mV, dtype=float)
+        gamma = np.asarray(gamma, dtype=float)
+        return -leak_rate_per_ms * (
+            voltage_mV - e_l_mV
+            + gamma * magnesium_block(voltage_mV) * (voltage_mV - e_e_mV)
+        )
+
+    def d_gamma(gamma):
+        return -(np.asarray(gamma, dtype=float) - gamma0) / tau_d_ms
+
+    voltage_grid, gamma_grid = np.meshgrid(
+        np.linspace(*voltage_limits_mV, int(grid_shape[0])),
+        np.linspace(*gamma_limits, int(grid_shape[1])),
+    )
+    grid_d_voltage = d_voltage(voltage_grid, gamma_grid)
+    grid_d_gamma = d_gamma(gamma_grid)
+    # Normalize arrows because V and gamma have different numerical units.
+    scaled_d_voltage = grid_d_voltage / np.ptp(voltage_limits_mV)
+    scaled_d_gamma = grid_d_gamma / np.ptp(gamma_limits)
+    speed = np.hypot(scaled_d_voltage, scaled_d_gamma)
+    arrow_d_voltage = np.divide(
+        scaled_d_voltage, speed, out=np.zeros_like(speed), where=speed > 0.0
+    )
+    arrow_d_gamma = np.divide(
+        scaled_d_gamma, speed, out=np.zeros_like(speed), where=speed > 0.0
+    )
+
+    nullcline_voltage_mV = np.linspace(*voltage_limits_mV, nullcline_points)
+    voltage_denominator = (
+        magnesium_block(nullcline_voltage_mV)
+        * (nullcline_voltage_mV - e_e_mV)
+    )
+    voltage_nullcline_gamma = np.divide(
+        -(nullcline_voltage_mV - e_l_mV),
+        voltage_denominator,
+        out=np.full_like(nullcline_voltage_mV, np.nan),
+        where=np.abs(voltage_denominator) > 1e-12,
+    )
+
+    fixed_point_voltages = np.asarray(
+        find_fixed_points(
+            gamma0 * float(experiment.g_L / nS),
+            g_l=float(experiment.g_L / nS),
+            e_l=e_l_mV,
+            e_e=e_e_mV,
+            a=magnesium_coefficient,
+            b=0.08,
+        ),
+        dtype=float,
+    )
+    fixed_points = np.column_stack(
+        (fixed_point_voltages, np.full(fixed_point_voltages.size, gamma0))
+    )
+    separatrix_branches = []
+    stable_eigenvalue = None
+    stable_eigenvector = None
+    if fixed_point_voltages.size == 3:
+        saddle = fixed_points[1]
+        voltage_delta = 1e-4
+        voltage_derivative = float(
+            (d_voltage(saddle[0] + voltage_delta, gamma0)
+             - d_voltage(saddle[0] - voltage_delta, gamma0))
+            / (2.0 * voltage_delta)
+        )
+        gamma_derivative = float(
+            -leak_rate_per_ms
+            * magnesium_block(saddle[0])
+            * (saddle[0] - e_e_mV)
+        )
+        jacobian = np.array([
+            [voltage_derivative, gamma_derivative],
+            [0.0, -1.0 / tau_d_ms],
+        ])
+        eigenvalues, eigenvectors = np.linalg.eig(jacobian)
+        stable_indices = np.flatnonzero(eigenvalues.real < 0.0)
+        stable_index = stable_indices[np.argmin(eigenvalues[stable_indices].real)]
+        stable_eigenvalue = float(eigenvalues[stable_index].real)
+        stable_eigenvector = eigenvectors[:, stable_index].real
+        stable_eigenvector /= np.linalg.norm(stable_eigenvector)
+
+        def vector_field(_time, state):
+            return np.array([
+                d_voltage(state[0], state[1]), d_gamma(state[1])
+            ])
+
+        def boundary_event(_time, state):
+            return min(
+                state[0] - voltage_limits_mV[0],
+                voltage_limits_mV[1] - state[0],
+                state[1] - gamma_limits[0],
+                gamma_limits[1] - state[1],
+            )
+
+        boundary_event.terminal = True
+        boundary_event.direction = 0
+        for sign in (-1.0, 1.0):
+            solution = solve_ivp(
+                vector_field,
+                (0.0, -25.0 * tau_d_ms),
+                saddle + sign * saddle_offset * stable_eigenvector,
+                events=boundary_event,
+                max_step=min(tau_d_ms / 50.0, 0.25),
+                rtol=1e-9,
+                atol=1e-11,
+            )
+            if not solution.success:
+                raise RuntimeError(solution.message)
+            separatrix_branches.append(solution.y.T)
+
+    return {
+        "s0": s0,
+        "gamma_scale": gamma_scale,
+        "gamma0": gamma0,
+        "gamma_standard_deviation": gamma_standard_deviation,
+        "tau_d_ms": tau_d_ms,
+        "voltage_limits_mV": voltage_limits_mV,
+        "gamma_limits": gamma_limits,
+        "voltage_grid_mV": voltage_grid,
+        "gamma_grid": gamma_grid,
+        "d_voltage": grid_d_voltage,
+        "d_gamma": grid_d_gamma,
+        "arrow_d_voltage": arrow_d_voltage,
+        "arrow_d_gamma": arrow_d_gamma,
+        "nullcline_voltage_mV": nullcline_voltage_mV,
+        "voltage_nullcline_gamma": voltage_nullcline_gamma,
+        "fixed_points": fixed_points,
+        "separatrix_branches": separatrix_branches,
+        "stable_eigenvalue": stable_eigenvalue,
+        "stable_eigenvector": stable_eigenvector,
+    }
+
+
+def plot_voltage_gamma_phase_plane_trajectories(
+    result,
+    experiment,
+    output_path,
+    *,
+    compartment_indices=(0,),
+    time_window_ms=DIAGNOSTIC_TIME_WINDOW_MS,
+    marker_times_ms=None,
+    arrow_alpha=0.9,
+    show_plot=False,
+):
+    """Plot one simulated ``(V, gamma)`` path over the deterministic drift field."""
+    if not 0.0 <= arrow_alpha <= 1.0:
+        raise ValueError("arrow_alpha must lie between zero and one")
+    compartment_indices = tuple(compartment_indices)
+    if len(compartment_indices) != 1:
+        raise ValueError("plot exactly one compartment per phase-plane figure")
+    phase_plane = compute_voltage_gamma_phase_plane(experiment)
+    time_ms = np.asarray(result["time_ms"], dtype=float)
+    voltage_mV = np.asarray(result["voltage_mV"], dtype=float)
+    gamma = np.asarray(result.get("gamma_nmda"), dtype=float)
+    if gamma.shape != voltage_mV.shape:
+        gamma = np.asarray(result["s_nmda"], dtype=float) * phase_plane["gamma_scale"]
+    start_ms, stop_ms = map(float, time_window_ms)
+    visible = (time_ms >= start_ms) & (time_ms <= stop_ms)
+    if not np.any(visible):
+        raise ValueError("time_window_ms does not overlap the simulation")
+    if marker_times_ms is None:
+        marker_times_ms = np.linspace(start_ms, stop_ms, 5)
+
+    figure, axis = plt.subplots(figsize=(11.5, 8.0), layout="constrained")
+    axis.quiver(
+        phase_plane["voltage_grid_mV"],
+        phase_plane["gamma_grid"],
+        phase_plane["arrow_d_voltage"],
+        phase_plane["arrow_d_gamma"],
+        color="#71889a",
+        alpha=arrow_alpha,
+        angles="uv",
+        scale_units="width",
+        scale=42.0,
+        pivot="mid",
+        width=0.0028,
+        headwidth=3.8,
+        headlength=4.5,
+        zorder=1,
+    )
+    axis.axhline(
+        phase_plane["gamma0"], color="black", lw=1.5,
+        label=rf"$\dot{{\gamma}}=0$ at $\gamma_0={phase_plane['gamma0']:.2f}$",
+    )
+    nullcline_visible = (
+        np.isfinite(phase_plane["voltage_nullcline_gamma"])
+        & (phase_plane["voltage_nullcline_gamma"] >= phase_plane["gamma_limits"][0])
+        & (phase_plane["voltage_nullcline_gamma"] <= phase_plane["gamma_limits"][1])
+    )
+    axis.plot(
+        phase_plane["nullcline_voltage_mV"][nullcline_visible],
+        phase_plane["voltage_nullcline_gamma"][nullcline_visible],
+        "-", color="black", lw=3.2, zorder=3, label=r"$\dot V=0$",
+    )
+    for branch_index, branch in enumerate(phase_plane["separatrix_branches"]):
+        axis.plot(
+            branch[:, 0], branch[:, 1], color="#e07a1f", lw=3.0,
+            zorder=4, label="separatrix at $s_0$" if branch_index == 0 else None,
+        )
+    for index, point in enumerate(phase_plane["fixed_points"]):
+        is_saddle = index == 1
+        axis.scatter(
+            *point, s=125, zorder=10,
+            facecolors="white" if is_saddle else "black",
+            edgecolors="black" if is_saddle else "white",
+            linewidths=2.5 if is_saddle else 1.8,
+        )
+
+    for compartment in compartment_indices:
+        if not 0 <= compartment < voltage_mV.shape[0]:
+            raise IndexError(f"compartment index {compartment} is out of range")
+        color = compartment_curve_color(compartment, CURVE_GAMMA)
+        axis.plot(
+            voltage_mV[compartment, visible], gamma[compartment, visible],
+            color=color, lw=1.5, alpha=0.9, zorder=5,
+            label=f"compartment {compartment}",
+        )
+        marker_indices = [
+            int(np.argmin(np.abs(time_ms - marker_time)))
+            for marker_time in marker_times_ms
+            if start_ms <= marker_time <= stop_ms
+        ]
+        axis.scatter(
+            voltage_mV[compartment, marker_indices],
+            gamma[compartment, marker_indices],
+            color=color, edgecolors="white", linewidths=0.7,
+            s=42, zorder=6,
+        )
+        for marker_time, marker_index in zip(
+            [t for t in marker_times_ms if start_ms <= t <= stop_ms], marker_indices
+        ):
+            axis.annotate(
+                f"{marker_time:.0f}",
+                (voltage_mV[compartment, marker_index], gamma[compartment, marker_index]),
+                xytext=(4, 4), textcoords="offset points", color=color,
+                fontsize=8, zorder=8,
+            )
+
+    axis.set(
+        xlim=phase_plane["voltage_limits_mV"],
+        ylim=phase_plane["gamma_limits"],
+        xlabel=r"membrane voltage $V$ [mV]",
+        ylabel=r"dimensionless NMDA input $\gamma$",
+        title=(
+            r"Momentary movement in the $(V,\gamma)$ phase plane"
+            + f"\ntrajectories and labeled times {start_ms:g}--{stop_ms:g} ms"
+        ),
+    )
+    axis.spines[["top", "right"]].set_visible(False)
+    axis.legend(loc="best", framealpha=0.95, fontsize=9)
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output_path, dpi=220, bbox_inches="tight")
+    if show_plot:
+        plt.show(block=False)
+    else:
+        plt.close(figure)
+    return phase_plane, figure, axis, output_path
+
+
+def animate_voltage_gamma_phase_plane_trajectory(
+    result,
+    experiment,
+    output_path,
+    *,
+    compartment=0,
+    time_window_ms=DIAGNOSTIC_TIME_WINDOW_MS,
+    frame_count=250,
+    fps=25,
+    arrow_alpha=0.9,
+):
+    """Animate one compartment's growing trajectory in the ``(V, gamma)`` plane."""
+    phase_plane = compute_voltage_gamma_phase_plane(experiment)
+    time_ms = np.asarray(result["time_ms"], dtype=float)
+    voltage_mV = np.asarray(result["voltage_mV"], dtype=float)
+    gamma = np.asarray(result.get("gamma_nmda"), dtype=float)
+    if gamma.shape != voltage_mV.shape:
+        gamma = np.asarray(result["s_nmda"], dtype=float) * phase_plane["gamma_scale"]
+    if not 0 <= compartment < voltage_mV.shape[0]:
+        raise IndexError(f"compartment index {compartment} is out of range")
+    candidates = np.flatnonzero(
+        (time_ms >= float(time_window_ms[0]))
+        & (time_ms <= float(time_window_ms[1]))
+    )
+    if candidates.size == 0:
+        raise ValueError("time_window_ms does not overlap the simulation")
+    frame_indices = np.unique(np.linspace(
+        candidates[0], candidates[-1],
+        min(int(frame_count), candidates.size), dtype=int,
+    ))
+
+    figure, axis = plt.subplots(figsize=(11.5, 8.0), layout="constrained")
+    axis.quiver(
+        phase_plane["voltage_grid_mV"], phase_plane["gamma_grid"],
+        phase_plane["arrow_d_voltage"], phase_plane["arrow_d_gamma"],
+        color="#71889a", alpha=arrow_alpha, angles="uv", scale_units="width",
+        scale=42.0, pivot="mid", width=0.0028, headwidth=3.8,
+        headlength=4.5, zorder=1,
+    )
+    axis.axhline(
+        phase_plane["gamma0"], color="black", lw=1.5,
+        label=rf"$\dot{{\gamma}}=0$ at $\gamma_0={phase_plane['gamma0']:.2f}$",
+    )
+    nullcline_visible = (
+        np.isfinite(phase_plane["voltage_nullcline_gamma"])
+        & (phase_plane["voltage_nullcline_gamma"] >= phase_plane["gamma_limits"][0])
+        & (phase_plane["voltage_nullcline_gamma"] <= phase_plane["gamma_limits"][1])
+    )
+    axis.plot(
+        phase_plane["nullcline_voltage_mV"][nullcline_visible],
+        phase_plane["voltage_nullcline_gamma"][nullcline_visible],
+        "-", color="black", lw=3.2, zorder=3, label=r"$\dot V=0$",
+    )
+    for branch_index, branch in enumerate(phase_plane["separatrix_branches"]):
+        axis.plot(
+            branch[:, 0], branch[:, 1], color="#e07a1f", lw=3.0, zorder=4,
+            label="separatrix at $s_0$" if branch_index == 0 else None,
+        )
+    for index, point in enumerate(phase_plane["fixed_points"]):
+        is_saddle = index == 1
+        axis.scatter(
+            *point, s=125, zorder=10,
+            facecolors="white" if is_saddle else "black",
+            edgecolors="black" if is_saddle else "white",
+            linewidths=2.5 if is_saddle else 1.8,
+        )
+
+    trajectory_color = compartment_curve_color(compartment, CURVE_GAMMA)
+    trail, = axis.plot(
+        [], [], color=trajectory_color, lw=2.0, alpha=0.9, zorder=5,
+        label=f"compartment {compartment}",
+    )
+    current, = axis.plot(
+        [], [], "o", color=trajectory_color, markeredgecolor="white",
+        markersize=8, markeredgewidth=0.9, zorder=8,
+    )
+    title = axis.set_title("")
+    axis.set(
+        xlim=phase_plane["voltage_limits_mV"],
+        ylim=phase_plane["gamma_limits"],
+        xlabel=r"membrane voltage $V$ [mV]",
+        ylabel=r"dimensionless NMDA input $\gamma$",
+    )
+    axis.spines[["top", "right"]].set_visible(False)
+    # A fixed legend location avoids an expensive best-position search on
+    # every animation frame as the trajectory grows.
+    axis.legend(loc="upper right", framealpha=0.95, fontsize=9)
+
+    def update(frame_number):
+        stop = int(frame_indices[frame_number])
+        visible = np.arange(candidates[0], stop + 1)
+        trail.set_data(voltage_mV[compartment, visible], gamma[compartment, visible])
+        current.set_data(
+            [voltage_mV[compartment, stop]], [gamma[compartment, stop]]
+        )
+        title.set_text(
+            rf"Momentary movement in the $(V,\gamma)$ phase plane"
+            + f" — compartment {compartment}; t={time_ms[stop]:.1f} ms"
+        )
+        return trail, current, title
+
+    animation = FuncAnimation(
+        figure, update, frames=len(frame_indices), interval=1000 / fps, blit=False
+    )
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    animation.save(
+        output_path,
+        writer=FFMpegWriter(fps=fps, codec="mpeg4", bitrate=4000),
+        dpi=110,
+    )
+    plt.close(figure)
+    return output_path
+
+
+def simulate_and_plot_voltage_gamma_phase_plane(
+    experiment=None,
+    output_dir=OUTPUT_DIR,
+    *,
+    compartment_indices=(0, 1, 2),
+    show_plot=False,
+    create_mp4=True,
+):
+    """Run Brian2 once, then create one static plot and movie per compartment."""
+    experiment = default_experiment() if experiment is None else experiment
+    result = simulate_ampa_nmda_single_compartment_ensemble(experiment)
+    paths = []
+    animation_paths = []
+    figures = []
+    axes = []
+    phase_plane = None
+    for compartment in compartment_indices:
+        output_path = (
+            Path(output_dir)
+            / f"compartment_{compartment}_voltage_gamma_phase_plane.png"
+        )
+        phase_plane, figure, axis, output_path = plot_voltage_gamma_phase_plane_trajectories(
+            result,
+            experiment,
+            output_path,
+            compartment_indices=(compartment,),
+            show_plot=show_plot,
+        )
+        paths.append(output_path)
+        figures.append(figure)
+        axes.append(axis)
+        if create_mp4:
+            animation_paths.append(animate_voltage_gamma_phase_plane_trajectory(
+                result,
+                experiment,
+                Path(output_dir)
+                / f"compartment_{compartment}_voltage_gamma_phase_plane.mp4",
+                compartment=compartment,
+            ))
+    return {
+        "result": result,
+        "phase_plane": phase_plane,
+        "figures": figures,
+        "axes": axes,
+        "paths": paths,
+        "animation_paths": animation_paths,
+    }
+
+
 def default_experiment():
     """Return the same 3 s, 28 Hz experiment as the dwell-time analysis."""
     return default_gamma_switching_experiment()
@@ -1024,6 +1669,26 @@ class DetectOrderedNMDAInputSwitchTimes(unittest.TestCase):
         )
         self.assertEqual(len(run["paths"]), 1)
         self.assertTrue(run["paths"][0].exists())
+
+    def test_generate_three_instantaneous_separatrix_animations(self):
+        """Generate the 1500-frame green-boundary movies for compartments 0--2."""
+        run = simulate_and_plot_compartments_with_instantaneous_separatrix(
+            compartment_indices=(0, 1, 2),
+            show_plot=False,
+            create_mp4=True,
+        )
+        self.assertEqual(len(run["animation_paths"]), 3)
+        self.assertTrue(all(path.exists() for path in run["animation_paths"]))
+
+    def test_simulate_and_plot_voltage_gamma_phase_plane(self):
+        """Create one static phase plane and animation per compartment."""
+        run = simulate_and_plot_voltage_gamma_phase_plane(show_plot=True)
+        self.assertEqual(3, len(run["paths"]))
+        self.assertTrue(all(path.exists() for path in run["paths"]))
+        self.assertEqual(3, len(run["animation_paths"]))
+        self.assertTrue(all(path.exists() for path in run["animation_paths"]))
+        self.assertEqual(2, len(run["phase_plane"]["separatrix_branches"]))
+        self.assertLess(run["phase_plane"]["stable_eigenvalue"], 0.0)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import numpy as np
 from CompartmentCurveColors import (
     CURVE_GAMMA,
     CURVE_VOLTAGE,
+    bistability_region_style,
     compartment_curve_color,
     gamma_bifurcation_style,
 )
@@ -151,6 +152,44 @@ def complete_dwell_intervals(states, time_ms):
                 "start_time_ms": float(time_ms[start]),
                 "stop_time_ms": float(time_ms[stop]),
                 "duration_ms": float(time_ms[stop] - time_ms[start]),
+            })
+    return intervals
+
+
+def complete_ordered_dwell_intervals(accepted_transitions, time_key):
+    """Return dwell intervals bounded by consecutive accepted switch records.
+
+    Eliminated gamma excursions never enter ``accepted_transitions``.  Using
+    ``start_time_ms`` therefore measures effective gamma-state durations,
+    whereas ``voltage_time_ms`` measures the corresponding voltage-state
+    durations.  Only alternating directions bound a genuine complete dwell.
+    """
+    records_by_compartment = {}
+    for record in accepted_transitions:
+        records_by_compartment.setdefault(record["compartment_index"], []).append(
+            record
+        )
+    intervals = []
+    for compartment_index, records in records_by_compartment.items():
+        records.sort(key=lambda item: item[time_key])
+        interval_number = 0
+        for start_record, stop_record in zip(records[:-1], records[1:]):
+            if start_record["direction"] == stop_record["direction"]:
+                continue
+            start_time_ms = float(start_record[time_key])
+            stop_time_ms = float(stop_record[time_key])
+            if stop_time_ms <= start_time_ms:
+                continue
+            state = 1 if start_record["direction"] == "down_to_up" else -1
+            interval_number += 1
+            intervals.append({
+                "compartment_index": compartment_index,
+                "interval_number": interval_number,
+                "state": state,
+                "state_name": "Up" if state == 1 else "Down",
+                "start_time_ms": start_time_ms,
+                "stop_time_ms": stop_time_ms,
+                "duration_ms": stop_time_ms - start_time_ms,
             })
     return intervals
 
@@ -380,6 +419,82 @@ def analyze_empirical_switching(result, experiment):
     }
 
 
+def analyze_ordered_empirical_switching(result, experiment):
+    """Analyze dwell times and lags using the accepted moving-boundary pairs.
+
+    The import is intentionally local: the ordered-transition module reuses
+    the simulation and basic state utilities from this file.  At runtime both
+    modules are fully initialized, while their shared numerical implementation
+    remains identical to the diagnostic plots and animations.
+    """
+    from iteration_25_nmda_up_down_switch_rates.DetectOrderedNMDAInputSwitchTimes import (
+        classify_voltage_states_by_instantaneous_separatrix,
+        detect_ordered_transitions,
+        instantaneous_middle_fixed_point_envelope,
+    )
+
+    analysis = analyze_empirical_switching(result, experiment)
+    gamma_display = _nmda_display_quantity(
+        result, analysis, experiment, MODE_GAMMA
+    )
+    envelopes_mV = instantaneous_middle_fixed_point_envelope(
+        gamma_display["values"],
+        experiment,
+        gamma_display["thresholds"],
+    )
+    voltage_states = np.empty_like(analysis["voltage_states"])
+    for compartment in range(result["voltage_mV"].shape[0]):
+        voltage_states[compartment] = (
+            classify_voltage_states_by_instantaneous_separatrix(
+                result["voltage_mV"][compartment],
+                gamma_display["values"][compartment],
+                envelopes_mV[compartment],
+                gamma_display["thresholds"],
+                time_ms=result["time_ms"],
+            )
+        )
+
+    analysis["voltage_states"] = voltage_states
+    analysis["voltage_events"] = transition_events(
+        voltage_states, result["time_ms"]
+    )
+    ordering = detect_ordered_transitions(result, analysis, experiment)
+    accepted = ordering["accepted_transitions"]
+    transition_pairs = []
+    for record in accepted:
+        gamma_time_ms = float(record["start_time_ms"])
+        voltage_time_ms = float(record["voltage_time_ms"])
+        lag_ms = voltage_time_ms - gamma_time_ms
+        if lag_ms < 0:
+            raise ValueError(
+                "accepted voltage transition precedes its numbered gamma transition"
+            )
+        transition_pairs.append({
+            "compartment_index": record["compartment_index"],
+            "direction": record["direction"],
+            "event_number": record["event_number"],
+            "s_time_ms": gamma_time_ms,
+            "voltage_time_ms": voltage_time_ms,
+            "voltage_minus_s_ms": lag_ms,
+        })
+
+    analysis["s_dwell_intervals"] = complete_ordered_dwell_intervals(
+        accepted, "start_time_ms"
+    )
+    analysis["voltage_dwell_intervals"] = complete_ordered_dwell_intervals(
+        accepted, "voltage_time_ms"
+    )
+    analysis["transition_pairs"] = transition_pairs
+    analysis["ordering"] = ordering
+    analysis["middle_fixed_point_envelopes_mV"] = envelopes_mV
+    analysis["summary"] = summarize_switching_times(
+        analysis["s_dwell_intervals"],
+        analysis["voltage_dwell_intervals"],
+        transition_pairs,
+    )
+    return analysis
+
+
 def _plot_state_segmented_trace(axis, time_ms, values, states, color, label):
     axis.plot(time_ms, np.where(states == -1, values, np.nan), ":", color=color,
               lw=1.5, label=f"{label} Down")
@@ -429,17 +544,26 @@ def plot_empirical_switching_diagnostics(
                 fit_axis.plot(norm.pdf(grid, mean, sigma), grid, color=color, lw=2,
                               label=name)
         if row_index == 0:
-            middle_fixed_point_mV = analysis["middle_fixed_point_mV"]
-            fixed_point_label = rf"$V_2(s_0)={middle_fixed_point_mV:.2f}\,\mathrm{{mV}}$"
+            voltage_bifurcations_mV = sorted(
+                item["voltage_mV"]
+                for item in analysis.get("voltage_bifurcations", ())
+            )
             for voltage_axis in (trace_axis, histogram_axis, fit_axis):
-                voltage_axis.axhline(
-                    middle_fixed_point_mV,
-                    color="black",
-                    linestyle="--",
-                    linewidth=1.6,
-                    label=fixed_point_label,
-                )
+                if len(voltage_bifurcations_mV) == 2:
+                    voltage_axis.axhspan(
+                        *voltage_bifurcations_mV,
+                        **bistability_region_style(),
+                        zorder=0,
+                        label="bistable region",
+                    )
         if row_index == 1:
+            for s_axis in (trace_axis, histogram_axis, fit_axis):
+                s_axis.axhspan(
+                    *nmda_display["thresholds"],
+                    **bistability_region_style(),
+                    zorder=0,
+                    label="bistable region",
+                )
             for bifurcation_index, threshold in enumerate(
                 nmda_display["thresholds"], start=1
             ):
@@ -610,14 +734,17 @@ def plot_individual_state_split_traces(
             voltage_color,
             f"compartment {model_index}",
         )
-        middle_fixed_point_mV = analysis["middle_fixed_point_mV"]
-        axes[0].axhline(
-            middle_fixed_point_mV,
-            color="black",
-            linestyle="--",
-            linewidth=1.6,
-            label=rf"$V_2(s_0)={middle_fixed_point_mV:.2f}\,\mathrm{{mV}}$",
+        voltage_bifurcations_mV = sorted(
+            item["voltage_mV"]
+            for item in analysis.get("voltage_bifurcations", ())
         )
+        if len(voltage_bifurcations_mV) == 2:
+            axes[0].axhspan(
+                *voltage_bifurcations_mV,
+                **bistability_region_style(),
+                zorder=0,
+                label="bistable region",
+            )
         for bifurcation in analysis.get("voltage_bifurcations", ()):
             gamma_index = bifurcation["gamma_bifurcation_index"]
             voltage_index = bifurcation["voltage_bifurcation_index"]
@@ -639,6 +766,12 @@ def plot_individual_state_split_traces(
             analysis["s_states"][model_index],
             gamma_color,
             f"compartment {model_index}",
+        )
+        axes[1].axhspan(
+            *nmda_display["thresholds"],
+            **bistability_region_style(),
+            zorder=0,
+            label="bistable region",
         )
         for bifurcation_index, threshold in enumerate(
             nmda_display["thresholds"], start=1
@@ -662,14 +795,15 @@ def plot_individual_state_split_traces(
                 voltage_color,
                 f"compartment {model_index}",
             )
-        if "middle_fixed_point_y_ms" in analysis:
-            middle_fixed_point_y_ms = analysis["middle_fixed_point_y_ms"]
-            axes[2].axhline(
-                middle_fixed_point_y_ms,
-                color="black",
-                linestyle="--",
-                linewidth=1.6,
-                label=rf"$y_2=Y(V_2(s_0))={middle_fixed_point_y_ms:.2f}\,\mathrm{{ms}}$",
+        y_bifurcations_ms = sorted(
+            item["y_ms"] for item in analysis.get("voltage_bifurcations", ())
+        )
+        if len(y_bifurcations_ms) == 2:
+            axes[2].axhspan(
+                *y_bifurcations_ms,
+                **bistability_region_style(),
+                zorder=0,
+                label="bistable region",
             )
         for bifurcation in analysis.get("voltage_bifurcations", ()):
             gamma_index = bifurcation["gamma_bifurcation_index"]
@@ -724,7 +858,7 @@ def simulate_and_plot_empirical_switching_times(
 ):
     """Run Brian2, analyze empirical switching, and save both diagnostics."""
     result = simulate_ampa_nmda_single_compartment_ensemble(experiment)
-    analysis = analyze_empirical_switching(result, experiment)
+    analysis = analyze_ordered_empirical_switching(result, experiment)
     output_dir = Path(output_dir)
     diagnostics_path, _, _ = plot_empirical_switching_diagnostics(
         result, analysis, output_dir / "empirical_switching_diagnostics.png",

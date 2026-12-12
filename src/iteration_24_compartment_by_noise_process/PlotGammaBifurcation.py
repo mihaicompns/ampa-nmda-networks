@@ -5,6 +5,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from CompartmentCurveColors import bistability_region_style
 from CompartmentCurveColors import gamma_bifurcation_style
 from scipy.optimize import brentq
 
@@ -390,7 +391,7 @@ def _plot_gamma_distribution_regimes(axis, bifurcation_points, parameters):
         label="monostable Down",
     )
     axis.axvspan(
-        gamma_bifurcation_1, gamma_bifurcation_2, color="0.5", alpha=0.16,
+        gamma_bifurcation_1, gamma_bifurcation_2, **bistability_region_style(),
         label="bistable",
     )
     axis.axvspan(
@@ -456,7 +457,7 @@ def plot_gamma_bifurcation(
     axis.axvspan(0.0, bifurcation_1.gamma, color="tab:blue", alpha=0.08,
                  label="monostable Down region")
     axis.axvspan(bifurcation_1.gamma, bifurcation_2.gamma,
-                 color="0.5", alpha=0.16, label="bistable region")
+                 **bistability_region_style(), label="bistable region")
     axis.axvspan(bifurcation_2.gamma, 10.5, color="tab:orange", alpha=0.08,
                  label="monostable Up region")
     axis.plot(gamma[low_branch], voltage[low_branch], color="tab:blue", lw=2.5,
